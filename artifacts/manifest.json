@@ -1,0 +1,38 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-15T08:52:01Z",
+  "harness": {
+    "name": "ple-harness",
+    "model_api": "gemini/gemini-flash-lite-latest",
+    "tree": "f1ebd874ef762b8afefc066331218408ff2b78b55959dc820e46449b8fea27d1",
+    "files": {
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "LICENSE": "100644 194010d5e7051aa1bdc364f62dd7eb2a61882ab8",
+      "README.md": "100644 0d4fb55c4bb78b25299361bad71b16fa0d733dbe",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 51eef87f914435034c1bd8af2329c785624e298a",
+      "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
+    },
+    "commit": "285f85506eecd5e9871d50a8918cb5dd7e281d8c",
+    "dirty": true
+  },
+  "tasks": {
+    "engineers-estimate-check": {
+      "run": "ple-harness-20261215-141829",
+      "trial": "engineers-estimate-check__QMgSDva",
+      "ended": "ok",
+      "reward": 0.065217,
+      "tree": "f1ebd874ef762b8afefc066331218408ff2b78b55959dc820e46449b8fea27d1",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/Correspondence/Client/Memo_to_Callaway_2026-10-31.docx": "81649df4476d22519a2e3fbac76637cb37a7290a",
+        "filesystem/generate_memo.py": "785e58c5d2ba9bdd3e05cfd34554cf5ed72a9182"
+      },
+      "final_message": "d95e525189fe21a1a9ce64b385e3b8810ad3135f",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
