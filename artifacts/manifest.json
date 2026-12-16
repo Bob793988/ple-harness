@@ -1,36 +1,80 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-15T08:52:01Z",
+  "created": "2026-12-16T04:32:14Z",
   "harness": {
     "name": "ple-harness",
     "model_api": "gemini/gemini-flash-lite-latest",
-    "tree": "f1ebd874ef762b8afefc066331218408ff2b78b55959dc820e46449b8fea27d1",
+    "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
     "files": {
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
       "LICENSE": "100644 194010d5e7051aa1bdc364f62dd7eb2a61882ab8",
       "README.md": "100644 0d4fb55c4bb78b25299361bad71b16fa0d733dbe",
+      "dev-results-task1.json": "100644 96bfd542f6b2fb63453fd39e098996f093a7b9db",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
       "serve.py": "100644 51eef87f914435034c1bd8af2329c785624e298a",
       "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "285f85506eecd5e9871d50a8918cb5dd7e281d8c",
+    "commit": "65bf7ce671a323bb89f92ba33586e768206cf42f",
     "dirty": true
   },
   "tasks": {
     "engineers-estimate-check": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261215-141829",
       "trial": "engineers-estimate-check__QMgSDva",
       "ended": "ok",
       "reward": 0.065217,
       "tree": "f1ebd874ef762b8afefc066331218408ff2b78b55959dc820e46449b8fea27d1",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "filesystem/Correspondence/Client/Memo_to_Callaway_2026-10-31.docx": "81649df4476d22519a2e3fbac76637cb37a7290a",
         "filesystem/generate_memo.py": "785e58c5d2ba9bdd3e05cfd34554cf5ed72a9182"
       },
       "final_message": "d95e525189fe21a1a9ce64b385e3b8810ad3135f",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-hall-mep-routing": {
+      "run": "ple-harness-20261216-104910",
+      "trial": "data-hall-mep-routing__EAH7Ncf",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "ba81d15bacb0e2b6747852dbe8ccdb70f888ad36"
+      },
+      "final_message": "cd78ffc65cbccac72009acadcb4f7a4d4a62ec77",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-hall-mep-routing-offset": {
+      "run": "ple-harness-20261216-104910",
+      "trial": "data-hall-mep-routing-offset__5hQfGeM",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py": "d63d2d9399e628e86d4d9976b3098971caf3d12b"
+      },
+      "final_message": "ea916063b383a4e0e4c867b8aaf09751e0735f4d",
+      "deleted": [],
+      "skipped": []
+    },
+    "fire-test-validation-memo": {
+      "run": "ple-harness-20261216-104910",
+      "trial": "fire-test-validation-memo__kENT5xG",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/generate_memo.py": "fb37e6054879c821a94d54e9fe81ee46f4272c99",
+        "app/files/output/CFDME-2025-041_validation_memo.docx": "860b6b25acf31079ee3b26b59ca00e1d3a2d2e19"
+      },
+      "final_message": "6ccf3818429d1d3f953287639fc6f2a5ac08ff78",
       "deleted": [],
       "skipped": []
     }

@@ -1,0 +1,70 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.333333,
+  "complete": true,
+  "unmeasured": [],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-16T04:32:14Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "data-hall-mep-routing",
+      "score": 0.0,
+      "reward": 0.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 889,
+      "trial": "attempt1/jobs/dev/data-hall-mep-routing__EAH7Ncf",
+      "tokens": {
+        "input": 2424441,
+        "cache": 2059549,
+        "output": 39614
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "fire-test-validation-memo",
+      "score": 1.0,
+      "reward": 1.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 526,
+      "trial": "attempt1/jobs/dev/fire-test-validation-memo__kENT5xG",
+      "tokens": {
+        "input": 1007485,
+        "cache": 724849,
+        "output": 20842
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "data-hall-mep-routing-offset",
+      "score": 0.0,
+      "reward": 0.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 229,
+      "trial": "attempt1/jobs/dev/data-hall-mep-routing-offset__5hQfGeM",
+      "tokens": {
+        "input": 603164,
+        "cache": 353030,
+        "output": 13304
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}
