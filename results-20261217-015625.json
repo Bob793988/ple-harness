@@ -1,0 +1,62 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.0,
+  "complete": false,
+  "unmeasured": [
+    "solar-witness-test-package",
+    "frame-extension-method",
+    "fire-solve-convergence"
+  ],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-16T18:56:25Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "solar-witness-test-package",
+      "score": 0.0,
+      "reward": null,
+      "measured": false,
+      "status": "its image did not build: ERROR: failed to build: failed to solve: mount callback failed on /var/lib/desktop-containerd/daemon/tmpmounts/containerd-mount3028902615: mount callback failed on /var/lib/desktop-containerd/daemon/tmpmounts/containerd-mount3781310018: failed to write compressed diff: failed to create diff tar stream: failed to copy: /var/lib/desktop-containerd/daemon/tmpmounts/containerd-mount3781310018/app/tools/.venv/lib/python3.13/site-packages/aiofiles/tempfile/temptypes.py: write /var/lib/desktop-containerd/daemon/io.containerd.content.v1.content/ingest/f554757171a48053a32fb17376082105fe467f2f19efa422113a2c498c06fd88/data: read-only file system\n; rerun to build it again",
+      "kind": "image",
+      "seconds": null,
+      "trial": "",
+      "tokens": null,
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "frame-extension-method",
+      "score": 0.0,
+      "reward": null,
+      "measured": false,
+      "status": "no trial: Harbor failed",
+      "kind": "harbor failed",
+      "seconds": null,
+      "trial": "",
+      "tokens": null,
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "fire-solve-convergence",
+      "score": 0.0,
+      "reward": null,
+      "measured": false,
+      "status": "its image did not build: ERROR: failed to build: failed to solve: write /var/lib/desktop-containerd/daemon/io.containerd.metadata.v1.bolt/meta.db: read-only file system\n; rerun to build it again",
+      "kind": "image",
+      "seconds": null,
+      "trial": "",
+      "tokens": null,
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}
