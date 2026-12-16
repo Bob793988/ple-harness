@@ -1,11 +1,11 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-16T16:10:24Z",
+  "created": "2026-12-16T18:05:02Z",
   "harness": {
     "name": "ple-harness",
     "model_api": "gemini/gemini-flash-lite-latest",
-    "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
+    "tree": "0b1a7c512b4fbf0af5c0ee1899b28fb14c75ccc19c1eda31f1499eea40969935",
     "files": {
       "*CFD": "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
@@ -15,11 +15,12 @@
       "dev-results-batch2.json": "100644 425af4dd678d1ff5ddc2a1be9e8e18806b49e962",
       "dev-results-task1.json": "100644 96bfd542f6b2fb63453fd39e098996f093a7b9db",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "results-20261216-231025.json": "100644 4ed85f1c07863e9dde9c16fd15490a619056717a",
       "serve.py": "100644 e5151a3a4420e4adc603879b52dfa1d33fda6159",
       "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "94ea6e92fe625110632713690184935093357bcd",
+    "commit": "13b22f5844cd5af02bc6c796db2668c41d75fc1c",
     "dirty": false
   },
   "tasks": {
@@ -82,41 +83,53 @@
       "skipped": []
     },
     "data-center-site-model": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-220455",
       "trial": "data-center-site-model__uU4utCG",
       "ended": "harness: NonZeroAgentExitCodeError",
       "reward": 0.0,
       "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {},
       "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "deleted": [],
       "skipped": []
     },
     "footing-settlement-verification": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-220455",
       "trial": "footing-settlement-verification__2DgtLVe",
       "ended": "harness: NonZeroAgentExitCodeError",
       "reward": 0.0,
       "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {},
       "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "deleted": [],
       "skipped": []
     },
     "landscape-sheet-revision": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-220455",
       "trial": "landscape-sheet-revision__JFybdfc",
       "ended": "ok",
       "reward": 0.051948,
       "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "app/files/output/Memo_to_Callaway_10312026.md": "67c5982cf4a632749aa778da7af220d38f426620",
         "app/files/output/memo_to_callaway.txt": "67c5982cf4a632749aa778da7af220d38f426620"
       },
       "final_message": "385c140a6ce493b386af9eaf7f971d98e6900dc5",
+      "deleted": [],
+      "skipped": []
+    },
+    "eor-review-corrections": {
+      "run": "ple-harness-20261216-231129",
+      "trial": "eor-review-corrections__BfQ7xtF",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "0b1a7c512b4fbf0af5c0ee1899b28fb14c75ccc19c1eda31f1499eea40969935",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "deleted": [],
       "skipped": []
     }
