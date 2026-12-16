@@ -1,23 +1,26 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-16T04:32:14Z",
+  "created": "2026-12-16T16:10:24Z",
   "harness": {
     "name": "ple-harness",
     "model_api": "gemini/gemini-flash-lite-latest",
-    "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
+    "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
     "files": {
+      "*CFD": "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
       "LICENSE": "100644 194010d5e7051aa1bdc364f62dd7eb2a61882ab8",
       "README.md": "100644 0d4fb55c4bb78b25299361bad71b16fa0d733dbe",
+      "dev-results-batch1.json": "100644 8753b100c91174f738c335c69c9dc35c4b94ea5a",
+      "dev-results-batch2.json": "100644 425af4dd678d1ff5ddc2a1be9e8e18806b49e962",
       "dev-results-task1.json": "100644 96bfd542f6b2fb63453fd39e098996f093a7b9db",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
-      "serve.py": "100644 51eef87f914435034c1bd8af2329c785624e298a",
+      "serve.py": "100644 e5151a3a4420e4adc603879b52dfa1d33fda6159",
       "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "65bf7ce671a323bb89f92ba33586e768206cf42f",
-    "dirty": true
+    "commit": "94ea6e92fe625110632713690184935093357bcd",
+    "dirty": false
   },
   "tasks": {
     "engineers-estimate-check": {
@@ -36,12 +39,12 @@
       "skipped": []
     },
     "data-hall-mep-routing": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-104910",
       "trial": "data-hall-mep-routing__EAH7Ncf",
       "ended": "ok",
       "reward": 0.0,
       "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "ba81d15bacb0e2b6747852dbe8ccdb70f888ad36"
       },
@@ -50,12 +53,12 @@
       "skipped": []
     },
     "data-hall-mep-routing-offset": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-104910",
       "trial": "data-hall-mep-routing-offset__5hQfGeM",
       "ended": "ok",
       "reward": 0.0,
       "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py": "d63d2d9399e628e86d4d9976b3098971caf3d12b"
       },
@@ -64,17 +67,56 @@
       "skipped": []
     },
     "fire-test-validation-memo": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-104910",
       "trial": "fire-test-validation-memo__kENT5xG",
       "ended": "ok",
       "reward": 1.0,
       "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "app/files/generate_memo.py": "fb37e6054879c821a94d54e9fe81ee46f4272c99",
         "app/files/output/CFDME-2025-041_validation_memo.docx": "860b6b25acf31079ee3b26b59ca00e1d3a2d2e19"
       },
       "final_message": "6ccf3818429d1d3f953287639fc6f2a5ac08ff78",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-center-site-model": {
+      "run": "ple-harness-20261216-220455",
+      "trial": "data-center-site-model__uU4utCG",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "footing-settlement-verification": {
+      "run": "ple-harness-20261216-220455",
+      "trial": "footing-settlement-verification__2DgtLVe",
+      "ended": "harness: NonZeroAgentExitCodeError",
+      "reward": 0.0,
+      "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "landscape-sheet-revision": {
+      "run": "ple-harness-20261216-220455",
+      "trial": "landscape-sheet-revision__JFybdfc",
+      "ended": "ok",
+      "reward": 0.051948,
+      "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/output/Memo_to_Callaway_10312026.md": "67c5982cf4a632749aa778da7af220d38f426620",
+        "app/files/output/memo_to_callaway.txt": "67c5982cf4a632749aa778da7af220d38f426620"
+      },
+      "final_message": "385c140a6ce493b386af9eaf7f971d98e6900dc5",
       "deleted": [],
       "skipped": []
     }
