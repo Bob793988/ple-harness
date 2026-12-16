@@ -106,7 +106,7 @@ engineer's summary of what was delivered. Open every deliverable with your tools
 it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed with code, \
 not by hand. Check specifically for the mistakes engineers most often make: unit conversions (all lengths, forces, \
 pressures and loads in one consistent unit system), values copied from the wrong table row or code clause, arithmetic \
-slips, and deliverables left unfinished or in the wrong format. Do not create or change any file. If everything \
+slips, and deliverables left unfinished or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If everything \
 holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each \
 specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
