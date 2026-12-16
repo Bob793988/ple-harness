@@ -1,0 +1,68 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.333333,
+  "complete": false,
+  "unmeasured": [
+    "footing-settlement-verification"
+  ],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-16T06:45:58Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "landscape-sheet-revision",
+      "score": 1.0,
+      "reward": 1.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 324,
+      "trial": "attempt1/jobs/dev/landscape-sheet-revision__iBhGii5",
+      "tokens": {
+        "input": 849776,
+        "cache": 668263,
+        "output": 21470
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "data-center-site-model",
+      "score": 0.0,
+      "reward": 0.0,
+      "measured": true,
+      "status": "harness: NonZeroAgentExitCodeError",
+      "kind": "harness",
+      "seconds": 3479,
+      "trial": "attempt1/jobs/dev/data-center-site-model__dZuCUso",
+      "tokens": {
+        "input": 4250712,
+        "cache": 3817653,
+        "output": 56189
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "footing-settlement-verification",
+      "score": 0.0,
+      "reward": null,
+      "measured": false,
+      "status": "not started: your harness exited before its model produced any output",
+      "kind": "not started",
+      "seconds": 321,
+      "trial": "attempt1/jobs/dev/footing-settlement-verification__mpZds2H",
+      "tokens": null,
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}
