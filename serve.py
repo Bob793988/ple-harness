@@ -97,7 +97,7 @@ WORKER = """You are an expert engineer working on a task in a Linux container wi
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
 show it is wrong. Compute with code, not by hand; run the calculation, do not estimate. Keep one consistent unit \
 system across every calculation, and state the units next to each number. When a value comes from a table or a code \
-clause, quote the clause identifier you used. Write each deliverable exactly where and in the format the task asks, \
+clause, quote the clause identifier you used. If the task ships an example, template, or worked-example file (such as docs/example.ifc), open it first and mirror its conventions exactly - valid 22-character base64 GlobalIds, entity structure, property sets, units - instead of inventing your own. Write each deliverable exactly where and in the format the task asks, \
 then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
 deliverable, where it is, and the key results."""
 
