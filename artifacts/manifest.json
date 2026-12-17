@@ -1,11 +1,11 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-16T18:05:02Z",
+  "created": "2026-12-17T11:09:16Z",
   "harness": {
     "name": "ple-harness",
     "model_api": "gemini/gemini-flash-lite-latest",
-    "tree": "0b1a7c512b4fbf0af5c0ee1899b28fb14c75ccc19c1eda31f1499eea40969935",
+    "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
     "files": {
       "*CFD": "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
@@ -16,11 +16,13 @@
       "dev-results-task1.json": "100644 96bfd542f6b2fb63453fd39e098996f093a7b9db",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
       "results-20261216-231025.json": "100644 4ed85f1c07863e9dde9c16fd15490a619056717a",
+      "results-20261217-010502.json": "100644 c0c5ac814eccf9c905b3205f41ebd28441b07948",
+      "results-20261217-015625.json": "100644 e9722b59281cb6c8cb1630a850ea041ab7120c6d",
       "serve.py": "100644 e5151a3a4420e4adc603879b52dfa1d33fda6159",
       "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "13b22f5844cd5af02bc6c796db2668c41d75fc1c",
+    "commit": "b02c0f405e8ee24fcdfff6195ce48ae881246ef4",
     "dirty": false
   },
   "tasks": {
@@ -82,30 +84,6 @@
       "deleted": [],
       "skipped": []
     },
-    "data-center-site-model": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple-harness-20261216-220455",
-      "trial": "data-center-site-model__uU4utCG",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
-      "files": {},
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
-    "footing-settlement-verification": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple-harness-20261216-220455",
-      "trial": "footing-settlement-verification__2DgtLVe",
-      "ended": "harness: NonZeroAgentExitCodeError",
-      "reward": 0.0,
-      "tree": "69b79a8feae11d902a876820ef65276460674da1fc8a1c8b183093ad1ef2f85f",
-      "files": {},
-      "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      "deleted": [],
-      "skipped": []
-    },
     "landscape-sheet-revision": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-220455",
@@ -122,14 +100,57 @@
       "skipped": []
     },
     "eor-review-corrections": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-231129",
       "trial": "eor-review-corrections__BfQ7xtF",
       "ended": "harness: NonZeroAgentExitCodeError",
       "reward": 0.0,
       "tree": "0b1a7c512b4fbf0af5c0ee1899b28fb14c75ccc19c1eda31f1499eea40969935",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {},
       "final_message": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "deleted": [],
+      "skipped": []
+    },
+    "data-center-site-model": {
+      "run": "ple-harness-20261217-155216",
+      "trial": "data-center-site-model__sZX42YA",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "12ef4c703abc1c75ef46e5091599439ccfc4750c"
+      },
+      "final_message": "fea7589ae62e33e72b2eba62ffa5af224fedcbb4",
+      "deleted": [],
+      "skipped": []
+    },
+    "footing-settlement-verification": {
+      "run": "ple-harness-20261217-155216",
+      "trial": "footing-settlement-verification__Euc8KRz",
+      "ended": "ok",
+      "reward": 0.467742,
+      "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx": "a39dfcaa4e97f4bfac149794822183510437efe4",
+        "filesystem/make_memo.py": "bf9d881a3f1aeba879b26935a3a7f2408892f44d"
+      },
+      "final_message": "74de8503f060eefc9527005aec25092a2db6fa8b",
+      "deleted": [],
+      "skipped": []
+    },
+    "foundation-strategy": {
+      "run": "ple-harness-20261217-155216",
+      "trial": "foundation-strategy__PTyLGAm",
+      "ended": "ok",
+      "reward": 0.153125,
+      "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/dc_structural__foundation_strategy__blind/output/submission.zip": "7880e137f49ad1c92d61b17e78c0f92af5b35d5d"
+      },
+      "final_message": "8e02147e589e7e5ed63dda17c32efbe13ea29ed7",
       "deleted": [],
       "skipped": []
     }

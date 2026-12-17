@@ -1,0 +1,70 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.206956,
+  "complete": true,
+  "unmeasured": [],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-17T11:09:16Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "data-center-site-model",
+      "score": 0.0,
+      "reward": 0.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 621,
+      "trial": "attempt1/jobs/dev/data-center-site-model__sZX42YA",
+      "tokens": {
+        "input": 2117839,
+        "cache": 1825896,
+        "output": 24048
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "footing-settlement-verification",
+      "score": 0.467742,
+      "reward": 0.467742,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 739,
+      "trial": "attempt1/jobs/dev/footing-settlement-verification__Euc8KRz",
+      "tokens": {
+        "input": 1347732,
+        "cache": 1029235,
+        "output": 14568
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "foundation-strategy",
+      "score": 0.153125,
+      "reward": 0.153125,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 4530,
+      "trial": "attempt1/jobs/dev/foundation-strategy__PTyLGAm",
+      "tokens": {
+        "input": 6331489,
+        "cache": 5324158,
+        "output": 67899
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}
