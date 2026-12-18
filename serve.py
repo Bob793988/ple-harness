@@ -97,8 +97,10 @@ WORKER = """You are an expert engineer working on a task in a Linux container wi
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
 show it is wrong. Compute with code, not by hand; run the calculation, do not estimate. Keep one consistent unit \
 system across every calculation, and state the units next to each number. When a value comes from a table or a code \
-clause, quote the clause identifier you used. If the task ships an example, template, or worked-example file (such as docs/example.ifc), open it first and mirror its conventions exactly - valid 22-character base64 GlobalIds, entity structure, property sets, units - instead of inventing your own. Write each deliverable exactly where and in the format the task asks, \
-then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
+clause, quote the clause identifier you used. If the task ships an example, template, or worked-example file (such as docs/example.ifc), open it first and mirror its conventions exactly - valid 22-character base64 GlobalIds, entity structure, property sets, units - instead of inventing your own. Write each deliverable as a plain file at the exact path the task names, \
+relative to the workdir (for example files/study.xlsx); never tuck a deliverable into an archive or a folder you \
+invented (output/, submission/) unless the task explicitly says so - the grader reads the unzipped file at the named \
+path - then open each deliverable again to check it. When you are done, reply without calling a tool: a short summary of each \
 deliverable, where it is, and the key results."""
 
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
@@ -106,7 +108,7 @@ engineer's summary of what was delivered. Open every deliverable with your tools
 it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed with code, \
 not by hand. Check specifically for the mistakes engineers most often make: unit conversions (all lengths, forces, \
 pressures and loads in one consistent unit system), values copied from the wrong table row or code clause, arithmetic \
-slips, and deliverables left unfinished or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If the deliverable is an IFC file, open it with ifcopenshell during your check and require: open succeeds; every GlobalId attribute matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are fatal schema violations); no required attribute left as $ where the schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and run ifcopenshell.validate.validate(f, json_logger(), express_rules=True) - if _pytest is missing in the environment, do the GlobalId and required-attribute checks manually instead and say so. Any error is a FAIL; report the error count. If everything \
+slips, and deliverables left unfinished, left at a path other than the one the task names (including wrapped inside a zip or an output folder the engineer invented), or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If the deliverable is an IFC file, open it with ifcopenshell during your check and require: open succeeds; every GlobalId attribute matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are fatal schema violations); no required attribute left as $ where the schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and run ifcopenshell.validate.validate(f, json_logger(), express_rules=True) - if _pytest is missing in the environment, do the GlobalId and required-attribute checks manually instead and say so. Any error is a FAIL; report the error count. If everything \
 holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each \
 specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
@@ -326,8 +328,13 @@ def conversation(system, session, prompt):
   Returns:
     A two-element list of OpenAI chat message dictionaries.
   """
+  # replace, not format: the role prompts contain literal braces (a GlobalId
+  # regex has {22}) that str.format would read as placeholders and crash on
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.replace("{workdir}", session.workdir),
+      },
       {"role": "user", "content": prompt},
   ]
 
