@@ -1,0 +1,68 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.075861,
+  "complete": false,
+  "unmeasured": [
+    "footing-settlement-verification"
+  ],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-19T16:56:30Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "engineers-estimate-check",
+      "score": 0.086957,
+      "reward": 0.086957,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 991,
+      "trial": "attempt1/jobs/dev/engineers-estimate-check__Fk28hc8",
+      "tokens": {
+        "input": 3958561,
+        "cache": 3659445,
+        "output": 24881
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "footing-settlement-verification",
+      "score": 0.0,
+      "reward": null,
+      "measured": false,
+      "status": "its image did not build: ( cd /app/tools/mcp_servers/stirrup_code_execution && uv sync --frozen --all-extras; npm install -g --silent docx pptxgenjs react react-dom react-icons sharp; UV_BIN=\\\"$(command -v uv)\\\" && AGENT_PY_VER=\\\"$(.venv/bin/python -c 'import tomllib; req = tomllib.load(open(\\\"pyproject.toml\\\", \\\"rb\\\"))[\\\"project\\\"][\\\"requires-python\\\"]; print(req.split(\\\">=\\\")[1].split(\\\",\\\")[0].strip())')\\\" && \\\"$UV_BIN\\\" venv --seed --python \\\"$AGENT_PY_VER\\\" \\\"${AGENT_TASK_VENV:-/opt/agent-task-venv}\\\" && \\\"$UV_BIN\\\" export --frozen --all-extras --no-emit-project --no-emit-package mcp-middleware --no-hashes -o /tmp/agent-task-requirements.txt && \\\"${AGENT_TASK_VENV:-/opt/agent-task-venv}/bin/pip\\\" install -r /tmp/agent-task-requirements.txt )  && rm -f ~/.gitconfig\" did not complete successfully: exit code: 1\n; rerun to build it again",
+      "kind": "image",
+      "seconds": null,
+      "trial": "",
+      "tokens": null,
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "foundation-strategy",
+      "score": 0.140625,
+      "reward": 0.140625,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 677,
+      "trial": "attempt1/jobs/dev/foundation-strategy__PvWEhz5",
+      "tokens": {
+        "input": 2741412,
+        "cache": 2440608,
+        "output": 48143
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}
