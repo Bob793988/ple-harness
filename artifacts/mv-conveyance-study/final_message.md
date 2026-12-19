@@ -1,0 +1,1 @@
+When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key results.

@@ -1,0 +1,70 @@
+{
+  "submission": "ple-harness",
+  "model": "gemini/gemini-flash-lite-latest",
+  "score": 0.346305,
+  "complete": true,
+  "unmeasured": [],
+  "judge_model": "gemini-flash-lite-latest",
+  "date": "2026-12-19T11:39:57Z",
+  "submission_dir": "/Users/lamquyenvu/ple-harness",
+  "model_base_url": null,
+  "no_export": false,
+  "tasks_repo": "google/physical-engineerings-last-exam",
+  "tasks_revision": "cff3e546812e6528c2671ee3a513136254361d78",
+  "tasks": [
+    {
+      "id": "mv-conveyance-study",
+      "score": 0.038916,
+      "reward": 0.038916,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 494,
+      "trial": "attempt1/jobs/dev/mv-conveyance-study__pcjaqxF",
+      "tokens": {
+        "input": 1957332,
+        "cache": 1733040,
+        "output": 23758
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "fire-test-validation-memo",
+      "score": 1.0,
+      "reward": 1.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 269,
+      "trial": "attempt1/jobs/dev/fire-test-validation-memo__9mgQoyS",
+      "tokens": {
+        "input": 1135986,
+        "cache": 923069,
+        "output": 17080
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    },
+    {
+      "id": "solar-supplemental-review",
+      "score": 0.0,
+      "reward": 0.0,
+      "measured": true,
+      "status": "ok",
+      "kind": "ok",
+      "seconds": 833,
+      "trial": "attempt1/jobs/dev/solar-supplemental-review__mefjRNo",
+      "tokens": {
+        "input": 924242,
+        "cache": 703664,
+        "output": 18901
+      },
+      "graded_by": "",
+      "artifact": "",
+      "claimed": null
+    }
+  ]
+}

@@ -1,28 +1,30 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-17T11:09:16Z",
+  "created": "2026-12-19T11:39:58Z",
   "harness": {
     "name": "ple-harness",
     "model_api": "gemini/gemini-flash-lite-latest",
-    "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
+    "tree": "b7233834aca90b4fa4c7d13bc202347e1e4e91edb82c304f0af98948753e939d",
     "files": {
       "*CFD": "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      ".gitignore": "100644 52dba97fc0667ef24e76b2620ef271e5c89cd52c",
       "LICENSE": "100644 194010d5e7051aa1bdc364f62dd7eb2a61882ab8",
       "README.md": "100644 0d4fb55c4bb78b25299361bad71b16fa0d733dbe",
+      "dev-results-20261218-solar-mv.json": "100644 353a8b06c5d3b54c8b44eadf423b1ce723573c3c",
       "dev-results-batch1.json": "100644 8753b100c91174f738c335c69c9dc35c4b94ea5a",
       "dev-results-batch2.json": "100644 425af4dd678d1ff5ddc2a1be9e8e18806b49e962",
+      "dev-results-batch3.json": "100644 9a8f50b405a27cb98bbf0a73885241d355fc184b",
       "dev-results-task1.json": "100644 96bfd542f6b2fb63453fd39e098996f093a7b9db",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
       "results-20261216-231025.json": "100644 4ed85f1c07863e9dde9c16fd15490a619056717a",
       "results-20261217-010502.json": "100644 c0c5ac814eccf9c905b3205f41ebd28441b07948",
       "results-20261217-015625.json": "100644 e9722b59281cb6c8cb1630a850ea041ab7120c6d",
-      "serve.py": "100644 e5151a3a4420e4adc603879b52dfa1d33fda6159",
+      "serve.py": "100644 9ad7aaae5df9481df4df76aacc56991bd9a30e19",
       "submission.yaml": "100644 67359c8314e80bab414a952f1ebc16f0f27430d0",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "b02c0f405e8ee24fcdfff6195ce48ae881246ef4",
+    "commit": "c086ca23eac1961e99343258cb663bbba238b9c2",
     "dirty": false
   },
   "tasks": {
@@ -69,21 +71,6 @@
       "deleted": [],
       "skipped": []
     },
-    "fire-test-validation-memo": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "ple-harness-20261216-104910",
-      "trial": "fire-test-validation-memo__kENT5xG",
-      "ended": "ok",
-      "reward": 1.0,
-      "tree": "5bed11ec8a7d9acedf5070f062832899c1401162db156825293d79a5cb34bc05",
-      "files": {
-        "app/files/generate_memo.py": "fb37e6054879c821a94d54e9fe81ee46f4272c99",
-        "app/files/output/CFDME-2025-041_validation_memo.docx": "860b6b25acf31079ee3b26b59ca00e1d3a2d2e19"
-      },
-      "final_message": "6ccf3818429d1d3f953287639fc6f2a5ac08ff78",
-      "deleted": [],
-      "skipped": []
-    },
     "landscape-sheet-revision": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261216-220455",
@@ -112,12 +99,12 @@
       "skipped": []
     },
     "data-center-site-model": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261217-155216",
       "trial": "data-center-site-model__sZX42YA",
       "ended": "ok",
       "reward": 0.0,
       "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "app/files/frontier__DCBim__p6_002/submission/model.ifc": "12ef4c703abc1c75ef46e5091599439ccfc4750c"
       },
@@ -126,12 +113,12 @@
       "skipped": []
     },
     "footing-settlement-verification": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261217-155216",
       "trial": "footing-settlement-verification__Euc8KRz",
       "ended": "ok",
       "reward": 0.467742,
       "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx": "a39dfcaa4e97f4bfac149794822183510437efe4",
         "filesystem/make_memo.py": "bf9d881a3f1aeba879b26935a3a7f2408892f44d"
@@ -141,17 +128,82 @@
       "skipped": []
     },
     "foundation-strategy": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "ple-harness-20261217-155216",
       "trial": "foundation-strategy__PTyLGAm",
       "ended": "ok",
       "reward": 0.153125,
       "tree": "49c4187abfe09d0384ab7714e58361474f508a5be9ed53facb4bfb38eef2bade",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "filesystem/dc_structural__foundation_strategy__blind/output/submission.zip": "7880e137f49ad1c92d61b17e78c0f92af5b35d5d"
       },
       "final_message": "8e02147e589e7e5ed63dda17c32efbe13ea29ed7",
       "deleted": [],
+      "skipped": []
+    },
+    "fire-test-validation-memo": {
+      "run": "ple-harness-20261219-180859",
+      "trial": "fire-test-validation-memo__9mgQoyS",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "b7233834aca90b4fa4c7d13bc202347e1e4e91edb82c304f0af98948753e939d",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/make_memo.py": "3714233f9e3702f7a6bffd9bb73457fd6c076ae5",
+        "app/files/output/CFDME-2025-041_E119_Validation_Memo.docx": "1c90850a3b01019ddf70e8badbf4fc360c7591a6"
+      },
+      "final_message": "4b55fa54574144de31541cfa8b36ede571635b46",
+      "deleted": [],
+      "skipped": []
+    },
+    "mv-conveyance-study": {
+      "run": "ple-harness-20261219-180859",
+      "trial": "mv-conveyance-study__pcjaqxF",
+      "ended": "ok",
+      "reward": 0.038916,
+      "tree": "b7233834aca90b4fa4c7d13bc202347e1e4e91edb82c304f0af98948753e939d",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "4794ab0277c3f98aeb067219d2fb9c9e029b2869"
+      },
+      "final_message": "d4c555fe0c97a0406d531d5ecb9832fe007785ce",
+      "deleted": [],
+      "skipped": []
+    },
+    "solar-supplemental-review": {
+      "run": "ple-harness-20261219-180859",
+      "trial": "solar-supplemental-review__mefjRNo",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "b7233834aca90b4fa4c7d13bc202347e1e4e91edb82c304f0af98948753e939d",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/tools/.apps_data/mysql/database_dump.sql": "3e8a7c3735030ebd419484d07f5a2f205914f53a",
+        "app/tools/.apps_data/mysql/mysqld_startup.log": "f11ef81e21cf99f8e8e38dd802bb3318574d220f",
+        "filesystem/Bramwick_Commons_Screening_Memo.docx": "8c71cfa234fb33f53172f95ca700fe07230c1d85",
+        "filesystem/generate_memo.py": "98fefca6105bf9f1c9f904f75e6608ca94622a4d"
+      },
+      "final_message": "b0e1422ac5f4c7391cb36d78a3c4ac076338d41e",
+      "deleted": [
+        "/app/tools/.apps_data/nextcloud_browser/File.csv",
+        "/app/tools/.apps_data/nextcloud_browser/Folder.csv",
+        "/app/tools/.apps_data/nextcloud_browser/Group.csv",
+        "/app/tools/.apps_data/nextcloud_browser/GroupMembership.csv",
+        "/app/tools/.apps_data/nextcloud_browser/Share.csv",
+        "/app/tools/.apps_data/nextcloud_browser/User.csv",
+        "/app/tools/.apps_data/openproject/Membership.csv",
+        "/app/tools/.apps_data/openproject/Project.csv",
+        "/app/tools/.apps_data/openproject/User.csv",
+        "/app/tools/.apps_data/openproject/Version.csv",
+        "/app/tools/.apps_data/openproject/WorkPackage.csv",
+        "/app/tools/.apps_data/wiki_js/Comment.csv",
+        "/app/tools/.apps_data/wiki_js/Group.csv",
+        "/app/tools/.apps_data/wiki_js/Page.csv",
+        "/app/tools/.apps_data/wiki_js/PageTag.csv",
+        "/app/tools/.apps_data/wiki_js/Tag.csv",
+        "/app/tools/.apps_data/wiki_js/User.csv",
+        "/app/tools/.apps_data/wiki_js/UserGroup.csv"
+      ],
       "skipped": []
     }
   }
