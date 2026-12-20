@@ -165,3 +165,16 @@ Run `--trials 1` (one task at a time, already the default with the proxy
 absent), watch the first task's wall time, and if a 429 names an RPD limit,
 split the 29 tasks across evenings at `RPD / requests-per-task` per evening —
 count requests per task from the transcript log lines of the first task.
+
+## Freeze rule (docs/artifacts.md)
+
+The artifacts manifest's harness digest covers every repo file except
+`artifacts/` and `.env`; only README, LICENSE and CHANGELOG changes are
+exempt. Therefore:
+
+- All `scripts/` and `dev-results/` changes must land on main **before** the
+  final eval run; anything merged after would change the digest and force a
+  re-run.
+- After the final run starts, the only thing that may be committed is README.
+- Post-run notes (scores, figures data, writeup fragments) live outside the
+  repo, e.g. `~/ple-notes/`.
