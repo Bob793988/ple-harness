@@ -109,7 +109,10 @@ deliverable, where it is, and the key results."""
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
 engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
 it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed with code, \
-not by hand. Check specifically for the mistakes engineers most often make: unit conversions (all lengths, forces, \
+not by hand. Check the task's hard safety and feasibility requirements first: the scoring zeroes an
+entire item when a single one of them is violated, so any violation is an immediate FAIL naming the
+violated requirement or clause, and the other gaps matter only once every hard requirement holds.
+Check specifically for the mistakes engineers most often make: unit conversions (all lengths, forces, \
 pressures and loads in one consistent unit system), values copied from the wrong table row or code clause, arithmetic \
 slips, and deliverables left unfinished, left at a path other than the one the task names (including wrapped inside a zip or an output folder the engineer invented), or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If the deliverable is an IFC file, open it with ifcopenshell during your check and require: open succeeds; every GlobalId attribute matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are fatal schema violations); no required attribute left as $ where the schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and run ifcopenshell.validate.validate(f, json_logger(), express_rules=True) - if _pytest is missing in the environment, do the GlobalId and required-attribute checks manually instead and say so. Any error is a FAIL; report the error count. If everything \
 holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each \
@@ -450,7 +453,7 @@ async def agent(session, messages, tools, until, final=False):
       )
 
 
-async def solve(session):
+async def _solve(session):
   """Executes the planner, worker, and verifier loop for `session`.
 
   Args:
@@ -534,3 +537,34 @@ async def solve(session):
   return summary or session.final_message
 
 
+async def solve(session):
+  """Runs `_solve`, turning any harness error into a final summary.
+
+  The graders read the final message even when the run dies early, so a crash
+  must still end in `done`: the summary recorded so far, or, when nothing was
+  summarized yet, the deliverable files that exist in the workspace.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    The best available final summary.
+  """
+  try:
+    return await _solve(session)
+  except Exception as exc:  # pylint: disable=broad-except
+    await session.log(f"harness error: {type(exc).__name__}: {exc}")
+    summary = session.final_message
+    if not summary:
+      try:
+        listing = await session.exec(
+            "find . -type f -not -path './.git/*' 2>/dev/null | head -100"
+        )
+        files = str(listing.get("output", "")).strip()
+      except Exception:  # pylint: disable=broad-except
+        files = ""
+      summary = (
+          f"(run stopped early: {type(exc).__name__}: {exc})\n"
+          f"Deliverable files present in the workspace:\n{files}"
+      )
+    return summary
