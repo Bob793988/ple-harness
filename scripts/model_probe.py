@@ -58,7 +58,13 @@ BASH_TOOL = {
 def request(path, key, payload=None):
   """Sends one API request and returns (status, body, ratelimit notes)."""
   url = f"{BASE}{path}"
-  headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+  headers = {"Content-Type": "application/json"}
+  if payload is None:
+    # native endpoint: the key goes in the x-goog-api-key header
+    headers["x-goog-api-key"] = key
+  else:
+    # OpenAI-compatible endpoint: the key goes in the Authorization header
+    headers["Authorization"] = f"Bearer {key}"
   data = None
   if payload is not None:
     data = json.dumps(payload).encode()
