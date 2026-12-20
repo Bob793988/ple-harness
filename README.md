@@ -14,7 +14,8 @@ table lookups, arithmetic slips, and unfinished deliverables.
 
 | File | Purpose |
 |---|---|
-| `serve.py` | The plan-work-verify agent loop |
+| `serve.py` | Entry point; serves the harness |
+| `harness.py` | The plan-work-verify agent loop |
 | `taskbridge.py` | WebSocket serve protocol (from the PLE kit) |
 | `submission.yaml` | Entry metadata; `model_api` names the Google-sponsored model |
 | `requirements.txt` | Python dependencies |
