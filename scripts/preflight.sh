@@ -19,6 +19,10 @@ echo "host disk: ${host_gb} GB free on /System/Volumes/Data"
 vm_gb=$(docker container run --rm "$PROBE_IMG" df -k / 2>/dev/null | awk 'NR==2 {print int($4/1024/1024)}')
 echo "vm disk: ${vm_gb:-?} GB free inside Docker VM"
 [ -n "$vm_gb" ] && [ "$vm_gb" -ge "$MIN_VM_GB" ] || fail "Docker VM has only ${vm_gb:-?} GB free, need >= ${MIN_VM_GB} GB (run: docker builder prune -af)."
+margin=$((host_gb - ${vm_gb:-0}))
+echo "disk margin: ${margin} GB (host free minus VM free = worst-case host headroom)"
+[ "$margin" -ge 20 ] || fail "worst-case host headroom is only ${margin} GB, need >= 20 GB: prune inside the VM (docker builder prune -af, docker image prune -af) or shrink the Docker Desktop virtual disk limit before building."
+[ "${vm_gb:-0}" -le 70 ] || echo "WARN: VM reports ${vm_gb} GB free, above the ~64 GB cap: the virtual disk limit looks unset; host can still be swallowed by builds."
 
 # 4. Time Machine local snapshots (warning only: they pin freed blocks)
 snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple' || true)
