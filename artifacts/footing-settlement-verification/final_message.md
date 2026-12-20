@@ -1,30 +1,38 @@
-**Summary of Deliverable**
+I have completed the verification review for **Package A Verification Register Item 051** regarding the Block C spread footings and long-term settlement of the underlying compressible clay aquitard, and issued the formal verification memorandum as required.
 
-*   **Deliverable Name:** `Thelbridge_Verification_Memo_Item051_BlockC.docx`
-*   **Exact Path:** `/filesystem/Thelbridge_Verification_Memo_Item051_BlockC.docx`
-*   **Format:** Microsoft Word Document (.docx), structured strictly in accordance with the *Thelbridge Verification Memorandum template v1*.
-
-**Key Participants & Distribution:**
-*   **Sender:** Rahul Nimkar, Geotechnical Reviewer, Thelbridge Project Management Services
-*   **Recipient:** Adrian Vance, Project Engineer, Thelbridge Project Management Services
-*   **Copy (CC):** Rachel Marlbeck, University Program Director, Thornbury State University Office of Capital Programs
-*   **Date:** July 20, 2026
+### Deliverable Summary
+* **Exact Path:** `Thelbridge_Verification_Memo_Item051_BlockC.docx` (saved in the working directory / root).
+* **Format & Styling:** Microsoft Word document (.docx) adhering strictly to the template structure (`Thelbridge_Verification_Memo_TEMPLATE_v1.docx`), formatted in Calibri font, with complete header metadata, numbered findings, explicit engineering working, and formal sign-off.
 
 ---
 
-### Key Findings & Technical Results
+### Key Results & Memorandum Content Summary
 
-1.  **Scope and Assignment:** Verification Register Item 051 covers Block C spread footings and the long-term settlement of the underlying compressible Stratum 2 clay aquitard, falling due on July 20, 2026, ahead of the Level-3 concrete placement hold-point on July 22, 2026.
-2.  **Omission in EOR Calculation CB-GEO-007:** Review of Calloway Braddock Design Calculation CB-GEO-007 revealed that while Sheet 3 computed immediate elastic settlement ($S_i = 0.90$ in max at footing F-C6), **Sheet 4 (Consolidation) was left entirely blank and annotated *"Not computed. Serviceability taken from the immediate settlement result on Sheet 3."*** The Structural Engineer of Record (Gregory Nash, PE) completely omitted the mandatory long-term primary consolidation settlement analysis for spread footings bearing above the compressible clay aquitard.
-3.  **Independent Consolidation Analysis & Ultimate Settlement:** Independent calculation using Terzaghi one-dimensional consolidation theory for the 18-ft Stratum 2 CL clay layer ($H = 18$ ft, $C_c = 0.28$, $C_r = 0.045$, $e_0 = 0.92$, $\sigma'_0 = 1,850$ psf, $\sigma'_p = 1,900$ psf, $\Delta\sigma = 900$ psf at mid-layer El. 729.0) yielded:
-    *   Recompression settlement ($\sigma'_0 \to \sigma'_p$): $\approx 0.06$ inches
-    *   Virgin primary consolidation settlement ($\sigma'_p \to \sigma'_f$ where $\sigma'_f = 2,750$ psf): $\approx 5.06$ inches
-    *   **Total Primary Consolidation ($S_c$): $\approx 5.12$ inches**
-    Combining primary consolidation (~5.12 in) with immediate elastic settlement (~0.90 in) yields a projected ultimate total settlement of **~6.0 inches**, which exceeds the project total settlement tolerance of 1.0 inch (Specification Section 31 20 00 / Design Basis Memorandum Rev.2) by **500%**.
-4.  **Correlation with Site Settlement Monitoring:** Review of Block C Settlement Monitoring Records (`Settlement_Monitoring_BlockC.xlsx`, rounds 1 through 15) confirms that cumulative settlement at worst-performing interior footing F-C7 (monitoring point MP-7) reached **0.61 inches** as of June 26, 2026. Round-to-round intervals demonstrate an unmitigated, steady-to-increasing settlement rate, confirming that primary consolidation is actively underway and has already consumed 61% of the allowable total settlement tolerance during the structural framing phase.
-5.  **Disposition & Required Action:** 
-    *   **Disposition:** **REJECTED / ACTION REQUIRED** (Item 051 remains **OPEN**).
-    *   **Required Deliverables & Responsible Parties:** Before Item 051 can be closed and permanent work released, **Calloway Braddock Structural Engineers, LLC (Structural Engineer of Record, Gregory Nash, PE)** and **Kelbrook Geotechnical, Inc. (Geotechnical Engineer of Record, Alden Roscombe, PE)** must jointly produce and submit:
-        1. A rigorous geotechnical and structural engineering evaluation of Block C foundation settlement under sustained service loads.
-        2. A revised foundation design and mitigation plan (e.g., transition from spread footings to a deep foundation system such as driven pipe piles matching Block B, or a stiffened mat with ground improvement) guaranteeing compliance with project tolerances (1.0 in total / 0.5 in differential).
-        3. Resubmitted structural and geotechnical calculations and drawings through formal submittal channels for review by Thelbridge and formal approval by the Owner (Thornbury State University / Rachel Marlbeck).
+1. **Header Metadata:**
+   * **To:** Adrian Vance, Project Engineer, Thelbridge Project Management Services
+   * **From:** Rahul Nimkar, Geotechnical Reviewer, Thelbridge Project Management Services
+   * **CC:** Rachel Marlbeck, University Program Director, Thornbury State University
+   * **Date:** July 20, 2026
+   * **Subject:** Verification Memorandum: Package A Verification Register Item 051 — Block C Spread Footings and Long-Term Settlement
+
+2. **Section 1 (Purpose):**
+   * Addresses Item 051 (due 07/20/2026, two days prior to the Level-3 concrete placement) and evaluates the completeness, adequacy, and compliance of the settlement design for Block C spread footings bearing in Stratum 1 sand over the compressible Stratum 2 CL clay aquitard against project serviceability tolerances ($1.0\text{ in}$ total settlement / $0.5\text{ in}$ differential settlement).
+
+3. **Section 2 (Documents Reviewed):**
+   * Cites Kelbrook GIR (KGI-2024-0417 Rev.2), Vantree Laboratory Consolidation Report (VMT-2025-0109-CON), Calloway Braddock Calculation CB-GEO-007, Rowan Bay Settlement Monitoring Records (`SM-BLKC-2026-Rev14.xlsx`), Project Specification Section 31 20 00, geotechnical index test data, Verification Register Item 051, and the Owner's Basis of Design Memorandum Rev.2.
+
+4. **Section 3 (Basis of Review):**
+   * Applies the Owner's Basis of Design serviceability criteria ($\le 1.0\text{ in}$ total settlement, $\le 0.5\text{ in}$ differential settlement, angular distortion $\le 1/500$), ASTM D2435, Schmertmann et al. immediate settlement method, and standard 1D consolidation theory (Terzaghi).
+
+5. **Section 4 (Findings & Working):**
+   * **Finding 1 (Stratigraphy & Parameters):** Stratum 1 sand ($\gamma = 118\text{ pcf}$); Stratum 2 CL clay aquitard ($\gamma = 120\text{ pcf}$, thickness $H = 18\text{ ft} = 216\text{ in}$, $e_0 = 0.92$, $C_c = 0.28$, $C_r = 0.045$, $\sigma'_0 = 1,850\text{ psf}$ at mid-layer El. 729.0, $\sigma'_p = 1,900\text{ psf}$, $\text{OCR} = 1.03$). Interior footing F-C6 net bearing pressure $q_{\text{net}} = 3,730\text{ psf}$ and stress increase $\Delta\sigma = 900\text{ psf}$ ($\sigma'_f = 2,750\text{ psf}$).
+   * **Finding 2 (Immediate Settlement):** Schmertmann analysis in Calculation CB-GEO-007 (Sheet 3) confirms immediate elastic settlement $S_i = 0.90\text{ in}$ ($0.9\text{ in}$) and differential settlement $0.2\text{ in}$, satisfying criteria.
+   * **Finding 3 (Long-Term Consolidation Omission & Independent Check):** Calculation CB-GEO-007 **omitted** explicit primary consolidation analysis on Sheet 4 ("*Not computed. Serviceability taken from the immediate settlement result on Sheet 3.*"). Thelbridge's independent check using standard 1D consolidation theory yields:
+     $$S_c = \frac{C_r H}{1 + e_0} \log_{10}\left(\frac{\sigma'_p}{\sigma'_0}\right) + \frac{C_c H}{1 + e_0} \log_{10}\left(\frac{\sigma'_f}{\sigma'_p}\right) = 0.11 + 5.01 = 5.12\text{ inches}$$
+     (or $5.42\text{ in}$ normally consolidated), which **substantially exceeds** the $1.0\text{ in}$ allowable limit by >400%.
+   * **Finding 4 (Field Monitoring Correlation):** Rowan Bay monitoring records (`SM-BLKC-2026-Rev14.xlsx`, Round 15) show cumulative settlement reaching $-0.61\text{ in}$ at MP-7 (interior footing F-C7) as of 06/26/2026 (61% of total allowance), with incremental settlement actively accelerating under sequential framing and podium slab placement.
+
+6. **Section 5 (Conclusion, Disposition & Required Action):**
+   * **Disposition:** **NOT VERIFIED / REJECTED**. Item 051 cannot be closed.
+   * **Action Required & Responsible Party:** The Structural Engineer of Record (EOR), **Calloway Braddock Structural Engineers, LLC (Attention: Gregory Nash, PE)**, in coordination with **Kelbrook Geotechnical, Inc.**, must prepare and submit a revised/supplemental engineering calculation and mitigation report addressing primary consolidation settlement of the 18-ft CL clay layer, demonstrating compliance with settlement tolerances or providing an engineered mitigation design (ground improvement or deep foundations) prior to Level-3 placement.
+   * **Sign-off:** Rahul Nimkar, Geotechnical Reviewer, Thelbridge Project Management Services (07/20/2026).
