@@ -60,11 +60,20 @@ def main() -> int:
             "judge": run.get("judge_model", ""),
         }
 
-  cache = pathlib.Path.home() / ".cache/plebench/tasks" / revision / "tasks"
+  cache = pathlib.Path.home() / ".cache/plebench" / "tasks"
   rows, world_count, never_run = [], 0, []
   for task in dev["tasks"]:
     tid = task["id"]
-    toml_path = cache / tid / "task.toml"
+    # the local cache may hold any revision; prefer the one dev_set.yaml names,
+    # else take the newest folder that has this task
+    toml_path = None
+    for tasks_dir in [cache / revision / "tasks", *sorted(
+        cache.glob("*/tasks"), key=lambda p: p.stat().st_mtime, reverse=True
+    )]:
+      candidate = tasks_dir / tid / "task.toml"
+      if candidate.exists():
+        toml_path = candidate
+        break
     world, cpus, mem = "?", "?", "?"
     if toml_path.exists():
       data = tomllib.loads(toml_path.read_text())

@@ -119,3 +119,49 @@ done
 Pick the best-scoring candidate whose 29-task cost projection (tokens from
 `results.json` × Vertex pricing) fits the budget. Restore the entry's model
 afterwards: `git -C ~/ple-harness checkout -- submission.yaml`.
+
+## 7. Judge consistency: re-grade saved artifacts with the Opus judge (D2-A)
+
+The cross-model table needs ONE judge. Every run graded so far used the
+entry's own model as judge (no `MODEL_PROXY_URL` was set). Once the proxy is
+live, re-grade saved deliverables without re-running the model:
+
+```bash
+# scratch copy so the entry's real artifacts/ can never be touched
+rsync -a --exclude .git ~/ple-harness/ /tmp/ple-harness-regrade/
+cd ~/ple
+uv run python eval/run.py --artifacts /tmp/ple-harness-regrade \
+  --env-file ~/.ple-local.env --out runs/regrade-opus
+```
+
+- `--artifacts <entry dir>` reviews the entry's `artifacts/`, replays each
+  task's captured deliverables into a fresh container, and grades them with
+  the judge from the environment: with `MODEL_PROXY_URL` set that is
+  `claude-opus-5-5-judge` (the leaderboard's judge, with the same
+  refuse-once fallback). No model run, no token cost beyond grading.
+- Results go to `runs/regrade-opus/results.json`; the entry's `artifacts/` is
+  only read (verified in `eval/run.py: replay()` — it calls
+  `artifacts.review_directory` read-only and writes to `--out`).
+- `--tasks <id,id>` limits the re-grade to the cross-model subset.
+- Delete the scratch copy afterwards.
+
+## 8. gemini-3.8-flash free-tier limits (D2-B)
+
+The static docs page (`ai.google.dev/gemini-api/docs/rate-limits`) renders its
+per-model interactive RPM/RPD/TPM tables with JavaScript; only its Batch API
+tables are static (3.8 Flash: 3,000,000 batch-enqueued tokens — not applicable
+to this harness). Two zero-cost ways to get the real numbers:
+
+1. Bob opens <https://aistudio.google.com/rate-limit> while logged in — it
+   shows the live per-project limits for every model.
+2. The first 429 the batch hits names the exact metric and limit in its body
+   (as the probe's 429s did for the paid-only models); the harness retries
+   through it, so nothing is lost.
+
+Batch sizing rule until then: one task's harness conversation re-sends its
+context every turn (~4 M input tokens per task in the flash-lite runs, most
+of them cache hits), so the binding free-tier limit is usually TPM, not RPM.
+Run `--trials 1` (one task at a time, already the default with the proxy
+absent), watch the first task's wall time, and if a 429 names an RPD limit,
+split the 29 tasks across evenings at `RPD / requests-per-task` per evening —
+count requests per task from the transcript log lines of the first task.
