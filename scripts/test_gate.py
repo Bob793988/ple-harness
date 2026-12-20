@@ -18,7 +18,8 @@ Cases:
 1. ledger check exits 0 -> the run continues, no gate fix message,
 2. check exits 1 -> the worker receives the failing rows,
 3. check script missing -> the worker is asked to create it,
-4. LEDGER=0 -> no gate exec call at all, verifier sees the old summary view.
+4. LEDGER=0 -> no gate exec call at all, verifier sees the old summary view,
+5. empty ledger (prints [], exits 0) -> no gate round.
 
 Runs without real dependencies: `openai` is stubbed, the agent loop and the
 session are fakes. harness.py is reloaded per case because LEDGER is read at
@@ -60,6 +61,7 @@ MISSING_RESULT = {
     "output": "python3: can't open file"
               " '/tmp/ple/check_ledger.py': No such file or directory",
 }
+EMPTY_RESULT = {"exit_code": 0, "output": "[]"}
 
 
 class GateSession:
@@ -135,6 +137,8 @@ def main():
   session, stub = run_case(True, OK_RESULT)
   assert session.exec_count >= 1, "gate check never ran"
   assert session.exec_count == 3, session.exec_count  # 1 + one per fix round
+  assert any("timeout 300" in c for c in session.exec_commands), (
+      session.exec_commands)
   assert not any(gate_fix_marker in t for t in stub.user_texts())
   assert any("Hard-limit ledger" in t for t in stub.user_texts()), (
       "verifier must see the ledger, not the summary")
@@ -159,7 +163,13 @@ def main():
   assert any("The engineer's summary" in t for t in stub.user_texts()), (
       "LEDGER=0 must restore the summary-based verifier")
 
-  print("gate checks: 4/4 passed")
+  session, stub = run_case(True, EMPTY_RESULT)
+  assert session.exec_count == 3, session.exec_count  # 1 + one per fix round
+  assert not any(gate_fix_marker in t for t in stub.user_texts()), (
+      "an empty ledger must not trigger a gate round")
+  assert not any(gate_missing_marker in t for t in stub.user_texts())
+
+  print("gate checks: 5/5 passed")
 
 
 if __name__ == "__main__":

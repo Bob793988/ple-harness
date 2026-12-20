@@ -135,13 +135,15 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " and prints a JSON array of rows {id, demand, limit, ratio, pass}, exiting"
     " 1 when any row fails or cannot be computed and 0 otherwise. Keep both"
     " files under /tmp/ple and never inside a deliverable path. Redesign until"
-    " every ratio is <= 1; never relax a limit; cite the clause you satisfy.")
+    " every ratio is <= 1; never relax a limit; cite the clause you satisfy."
+    " If the task has no hard numeric limits, write an empty list and a check"
+    " script that prints [] and exits 0.")
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
-GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script, then reply with your updated summary."""
+GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
-GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row). Run it, make it pass, then reply with your updated summary."""
+GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row, prints [] and exits 0 when the task has no hard numeric limits). Run it, make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
 
 def tool(name, description, **params):
@@ -547,11 +549,15 @@ async def _solve(session):
       return
     gate_rounds += 1
     try:
-      result = await session.exec(f"python3 {LEDGER_DIR}/check_ledger.py")
+      result = await session.exec(
+          f"timeout 300 python3 {LEDGER_DIR}/check_ledger.py"
+      )
     except Exception as exc:  # pylint: disable=broad-except
       result = {"exit_code": 1, "output": f"the gate check crashed: {exc}"}
     code = result.get("exit_code")
     out = str(result.get("output", ""))
+    if code == 124:
+      out = f"check_ledger.py timed out\n{out}"
     gate_detail = out[-2000:]
     rows = fail = missing = "?"
     pos = out.rfind("[")
@@ -582,10 +588,13 @@ async def _solve(session):
     else:
       message = f"{GATE_FIX}\n\nCheck output:\n{gate_detail}"
     work.append({"role": "user", "content": message})
-    summary = (
+    # Final-message protection: graders read final_message.md, so a short or
+    # empty gate-round reply must never overwrite a real summary
+    reply = (
         await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
-        or summary
     )
+    if reply and len(reply) > 200:
+      summary = reply
 
   await run_gate()
   for _ in range(MAX_FIX_ROUNDS):
