@@ -72,8 +72,6 @@ def request(path, key, payload=None):
   try:
     with urllib.request.urlopen(req, timeout=240) as res:
       return res.status, json.loads(res.read()), ""
-  except (urllib.error.URLError, TimeoutError, OSError) as exc:
-    return "ERR", f"network: {type(exc).__name__}: {str(exc)[:200]}", ""
   except urllib.error.HTTPError as exc:
     body = exc.read().decode("utf-8", "replace")
     note = ""
@@ -88,6 +86,9 @@ def request(path, key, payload=None):
     except (ValueError, AttributeError):
       pass
     return exc.code, body, note
+  except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    # HTTPError is caught above; this is a timeout, reset or DNS failure
+    return "ERR", f"network: {type(exc).__name__}: {str(exc)[:200]}", ""
 
 
 def main() -> int:
