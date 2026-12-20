@@ -25,6 +25,11 @@ gcloud compute instances create ple-eval \
   --scopes=cloud-platform
 ```
 
+**Both last two flags are mandatory and travel together**: the
+`--service-account` attaches the identity and `--scopes=cloud-platform`
+authorizes it. Without the scope, ADC from the metadata server gets **403 on
+Vertex** even though the role binding is correct.
+
 - **Shape**: `e2-standard-8` (8 vCPU / 32 GB) matches the dev-set's biggest
   world task (6 CPU / 16.25 GB) with headroom for the proxy. `n2-standard-8`
   is ~2.6x the price for speed this workload does not need — task time is
@@ -61,6 +66,7 @@ judge fit in the remainder.
 gcloud compute ssh ple-eval --project=ple-harness-518306 --zone=us-central1-a
 # on the VM:
 git -C ~/ple-harness checkout main            # eval checkout stays on main
+gcloud auth print-access-token >/dev/null && echo ADC OK   # else the create command missed --scopes=cloud-platform
 sudo bash ~/ple-harness/scripts/setup_vm.sh   # idempotent; re-run freely
 # fill MODEL_PROXY_KEY (openssl rand -hex 24) and HF_TOKEN:
 chmod 600 ~/ple-local.env && nano ~/ple-local.env
