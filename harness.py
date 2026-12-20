@@ -80,6 +80,13 @@ CHECK_SHARE = 0.25
 # wrap-up
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
+# Hard-constraint gate (D6): the worker keeps a ledger of the task's hard
+# limits plus a script that recomputes each demand from the deliverables; the
+# harness runs the script itself and routes failures into redesign rounds.
+# LEDGER=0 restores the pre-gate behavior exactly (ablation switch).
+LEDGER = os.environ.get("LEDGER", "1") == "1"
+GATE_ROUNDS = 3
+LEDGER_DIR = "/tmp/ple"
 
 FINALIZE = """FINAL CHECK BEFORE TIME RUNS OUT. Compare what the task requires with what you have written so far. If any required deliverable is still missing, incomplete, or not at its exact required path, write the best complete version you can of it now. If every deliverable is already complete and in place, reply with the single word DONE and nothing else; otherwise reply with a one-line list of the paths you wrote."""
 
@@ -117,6 +124,24 @@ pressures and loads in one consistent unit system), values copied from the wrong
 slips, and deliverables left unfinished, left at a path other than the one the task names (including wrapped inside a zip or an output folder the engineer invented), or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If the deliverable is an IFC file, open it with ifcopenshell during your check and require: open succeeds; every GlobalId attribute matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are fatal schema violations); no required attribute left as $ where the schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and run ifcopenshell.validate.validate(f, json_logger(), express_rules=True) - if _pytest is missing in the environment, do the GlobalId and required-attribute checks manually instead and say so. Any error is a FAIL; report the error count. If everything \
 holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each \
 specific enough to fix: the file, the location, the wrong value, and the correct one."""
+
+
+WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
+    " row for every hard limit the task files impose (any shall, must not"
+    " exceed, max, min, capacity, or code check), each row with id, source"
+    " (file plus clause or page), kind (max|min|eq|check), limit, units. Then"
+    " create /tmp/ple/check_ledger.py, which recomputes each row's demand from"
+    " the deliverable files themselves - parse them, never hand-type a number -"
+    " and prints a JSON array of rows {id, demand, limit, ratio, pass}, exiting"
+    " 1 when any row fails or cannot be computed and 0 otherwise. Keep both"
+    " files under /tmp/ple and never inside a deliverable path. Redesign until"
+    " every ratio is <= 1; never relax a limit; cite the clause you satisfy.")
+
+VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
+
+GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script, then reply with your updated summary."""
+
+GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row). Run it, make it pass, then reply with your updated summary."""
 
 
 def tool(name, description, **params):
@@ -500,18 +525,93 @@ async def _solve(session):
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
-  work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
+  work = conversation(
+      WORKER_LEDGER if LEDGER else WORKER, session, f"{task}\n\n## Plan\n{plan}"
+  )
   summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
+  gate_rounds = 0
+  gate_detail = "(not run)"
+
+  async def run_gate() -> None:
+    """Runs the ledger check; on a failure routes one gate redesign round.
+
+    The gate is deterministic harness code, not a model verdict: it reads the
+    check script's exit code, never trusts the model's account of it. A
+    crashed check is a failure, never a crash of the run.
+
+    Args:
+      None. Mutates `summary`, `gate_rounds`, `gate_detail` (nonlocal).
+    """
+    nonlocal summary, gate_detail, gate_rounds
+    if not LEDGER or gate_rounds >= GATE_ROUNDS:
+      return
+    gate_rounds += 1
+    try:
+      result = await session.exec(f"python3 {LEDGER_DIR}/check_ledger.py")
+    except Exception as exc:  # pylint: disable=broad-except
+      result = {"exit_code": 1, "output": f"the gate check crashed: {exc}"}
+    code = result.get("exit_code")
+    out = str(result.get("output", ""))
+    gate_detail = out[-2000:]
+    rows = fail = missing = "?"
+    pos = out.rfind("[")
+    while pos != -1:
+      try:
+        parsed = json.loads(out[pos : out.rfind("]", pos) + 1])
+      except ValueError:
+        parsed = None
+      if isinstance(parsed, list) and parsed:
+        rows = len(parsed)
+        fail = sum(
+            1 for row in parsed
+            if isinstance(row, dict) and row.get("pass") is not True
+        )
+        missing = sum(
+            1 for row in parsed
+            if isinstance(row, dict) and row.get("demand") is None
+        )
+        break
+      pos = out.rfind("[", 0, pos)
+    await session.log(
+        f"gate: round={gate_rounds} rows={rows} fail={fail} missing={missing}"
+    )
+    if code == 0 or not time_for(until(CHECK_SHARE / 2)):
+      return
+    if code == 2 or "can't open file" in out or "No such file" in out:
+      message = GATE_MISSING
+    else:
+      message = f"{GATE_FIX}\n\nCheck output:\n{gate_detail}"
+    work.append({"role": "user", "content": message})
+    summary = (
+        await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
+        or summary
+    )
+
+  await run_gate()
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
-    review = (
-        f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-        f" summary\n{summary}"
-    )
+    if LEDGER:
+      try:
+        ledger = (
+            await session.read_file(f"{LEDGER_DIR}/ledger.json")
+        ).decode("utf-8", "replace")[:6000]
+      except Exception as exc:  # pylint: disable=broad-except
+        ledger = f"(ledger.json missing: {type(exc).__name__})"
+      review = (
+          f"## Task\n{task}\n\n## Hard-limit ledger\n{ledger}\n\n"
+          f"## Latest ledger check output\n{gate_detail}"
+      )
+      verifier_prompt = VERIFIER_AUDIT
+    else:
+      review = (
+          f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
+          f" summary\n{summary}"
+      )
+      verifier_prompt = VERIFIER
     verdict = await agent(
         session,
-        conversation(VERIFIER, session, review),
+        conversation(verifier_prompt, session, review),
         READ_ONLY,
         until(CHECK_SHARE / 2),
     )
@@ -533,6 +633,7 @@ async def _solve(session):
     summary = (
         await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
     )
+    await run_gate()
   if total is not None and time_for(WRAP_UP_SEC):
     work.append({"role": "user", "content": FINALIZE})
     finalize = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
