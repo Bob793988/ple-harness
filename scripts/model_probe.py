@@ -70,8 +70,10 @@ def request(path, key, payload=None):
     data = json.dumps(payload).encode()
   req = urllib.request.Request(url, data=data, headers=headers)
   try:
-    with urllib.request.urlopen(req, timeout=120) as res:
+    with urllib.request.urlopen(req, timeout=240) as res:
       return res.status, json.loads(res.read()), ""
+  except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    return "ERR", f"network: {type(exc).__name__}: {str(exc)[:200]}", ""
   except urllib.error.HTTPError as exc:
     body = exc.read().decode("utf-8", "replace")
     note = ""
@@ -120,6 +122,7 @@ def main() -> int:
         }],
         "tools": [BASH_TOOL],
         "max_tokens": 2000,
+        "reasoning_effort": "low",
     }
     code, body2, note = request(
         "/openai/chat/completions", key, payload
