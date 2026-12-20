@@ -12,11 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit-style check: solve() ends in a summary even when the harness raises.
+"""Unit-style check: solve() ends in a summary only after a model reply.
 
 Runs without the real dependencies: `openai` is stubbed because harness.py
 builds its client at import time, and the fake session stands in for
 `taskbridge.Session`.
+
+Cases:
+1. crash before the first model reply -> the exception propagates (the run
+   counts as not started and the evaluator retries it),
+2. crash after a model reply, no summary yet -> a file-listing summary,
+3. crash after a model reply with a summary recorded -> that summary,
+4. crash before a model reply with a summary recorded -> still propagates.
 """
 
 import asyncio
@@ -34,7 +41,9 @@ class _FakeClient:
     pass
 
 
-sys.modules.setdefault("openai", types.SimpleNamespace(AsyncOpenAI=_FakeClient))
+sys.modules.setdefault(
+    "openai", types.SimpleNamespace(AsyncOpenAI=_FakeClient)
+)
 
 import harness  # noqa: E402
 
@@ -42,10 +51,11 @@ import harness  # noqa: E402
 class FakeSession:
   """Records logs and stands in for `taskbridge.Session`."""
 
-  def __init__(self, files="deliverables/study.xlsx", final=""):
+  def __init__(self, files="deliverables/study.xlsx", final="", replied=False):
     self.instruction = "task"
     self.workdir = "/task"
     self.final_message = final
+    self.got_model_reply = replied
     self.files = files
     self.logs = []
 
@@ -59,25 +69,45 @@ class FakeSession:
     return {"exit_code": 0, "output": self.files}
 
 
-async def main():
-  original = harness.agent
+def crashes(agent, session, replied):
+  """Patches harness.agent to raise, optionally marking a model reply first."""
 
   async def boom(*args, **kwargs):
-    raise RuntimeError("planner exploded")
+    if replied:
+      session.got_model_reply = True
+    raise RuntimeError("agent exploded")
 
   harness.agent = boom
   try:
-    summary = await harness.solve(FakeSession())
+    return asyncio.run(harness.solve(session)), None
+  except RuntimeError as exc:
+    return None, exc
   finally:
-    harness.agent = original
-  assert "RuntimeError" in summary, summary
+    harness.agent = agent
+
+
+def main():
+  original = harness.agent
+
+  summary, exc = crashes(original, FakeSession(), replied=False)
+  assert summary is None and exc is not None, (summary, exc)
+
+  summary, exc = crashes(original, FakeSession(), replied=True)
+  assert exc is None and "RuntimeError" in summary, (summary, exc)
   assert "deliverables/study.xlsx" in summary, summary
 
   session = FakeSession(final="worker summary before the crash")
-  summary = await harness.solve(session)
-  assert summary == "worker summary before the crash", summary
+  summary, exc = crashes(original, session, True)
+  assert exc is None and summary == "worker summary before the crash", summary
   assert any("harness error" in line for line in session.logs), session.logs
-  print("solve guard: 2/2 checks passed")
+
+  summary, exc = crashes(
+      original, FakeSession(final="summary without a model reply"), False
+  )
+  assert summary is None and exc is not None, (summary, exc)
+
+  print("solve guard: 4/4 checks passed")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+  main()

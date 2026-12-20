@@ -391,6 +391,10 @@ async def agent(session, messages, tools, until, final=False):
           ),
           timeout,
       )
+      # a successful model reply means the run is "started": the graders count
+      # a harness error before the first one as not-started, so the guard in
+      # solve() re-raises while this flag is unset
+      session.got_model_reply = True
     except asyncio.TimeoutError:
       if wrap_up:
         return head
@@ -553,6 +557,10 @@ async def solve(session):
   try:
     return await _solve(session)
   except Exception as exc:  # pylint: disable=broad-except
+    # before any model reply the run counts as not started and the evaluator
+    # retries it: let the error propagate instead of ending it as done
+    if not getattr(session, "got_model_reply", False):
+      raise
     await session.log(f"harness error: {type(exc).__name__}: {exc}")
     summary = session.final_message
     if not summary:

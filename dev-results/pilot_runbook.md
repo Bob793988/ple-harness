@@ -75,9 +75,9 @@ This rewrites `dev-results/task_inventory.md` with the real `world`/`cpus`/
 `memory_mb` columns. Pick the two lightest tasks **other than**
 `footing-settlement-verification` — one `checks`, one `checks-judge`, so all
 three grading kinds are covered (footing is `rubric`). Substitute them for
-`<TASK2>,<TASK3>` below. If the inventory cannot run, fall back to
-`mv-conveyance-study,eor-review-corrections` (both ran before, so their task
-images are already built).
+`<TASK2>,<TASK3>` below. Until the inventory runs, use
+`mv-conveyance-study,eor-review-corrections` (one `checks`, one
+`checks-judge`).
 
 ## 5. Pilot: 3 tasks × 3 candidates, Opus 5.5 judge
 
@@ -104,9 +104,9 @@ done
 - The judge resolves automatically through `MODEL_PROXY_URL` and requests
   `claude-opus-5-5-judge` (fallback to Claude Opus 5 on refusal, as on the
   leaderboard).
-- footing-settlement-verification's image build failed on 2026-12-20 (disk
-  full, since fixed by turning off the containerd image store); its first
-  pilot run rebuilds it — expect up to an hour before the trial starts.
+- Only `footing-settlement-verification`'s task image exists locally (the
+  Docker VM disk was reset on 2026-12-19; everything else rebuilds on first
+  use — budget up to an hour of build per task before its trial starts).
 
 ## 6. Compare and decide
 
