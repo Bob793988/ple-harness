@@ -32,9 +32,40 @@ snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple' || true)
 [ -r "$HOME/.plekey2" ] || fail "~/.plekey2 is missing."
 KEY=$(cat "$HOME/.plekey2")
 code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -H "x-goog-api-key: $KEY" https://generativelanguage.googleapis.com/v1beta/models)
-unset KEY
 echo "key: auth HTTP $code"
 [ "$code" = "200" ] || fail "Gemini key check returned HTTP $code, expected 200."
+
+# 5b. Quota probe: ONE minimal generateContent call to the model named in
+# submission.yaml. Free-tier models carry tiny per-day quotas (3.8-flash: 20
+# requests/day), and a mid-task 429 produces a 0-file deliverable; a 429 here
+# names the quota metric and limit before the batch starts.
+script_dir=$(cd "$(dirname "$0")" && pwd)
+model_api=$(awk -F': ' '/^model_api:/ {print $2; exit}' "$script_dir/../submission.yaml")
+[ -n "$model_api" ] || fail "could not read model_api from submission.yaml."
+case "$model_api" in
+  google-cloud/*)
+    echo "quota: skipped for a google-cloud model ($model_api)."
+    ;;
+  gemini/*)
+    model=${model_api#gemini/}
+    resp=$(curl -s --max-time 120 -w '\n%{http_code}' -H "x-goog-api-key: $KEY" \
+      -H "Content-Type: application/json" \
+      -d '{"contents":[{"parts":[{"text":"Reply with the single word OK."}]}],"generationConfig":{"maxOutputTokens":32}}' \
+      "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+    code=$(printf '%s\n' "$resp" | tail -1)
+    echo "quota: $model generateContent HTTP $code"
+    if [ "$code" = "429" ]; then
+      printf '%s\n' "$resp" | sed -n 's/.*"quotaId": *"\([^"]*\)".*/quota exhausted: \1/p' | head -1
+      printf '%s\n' "$resp" | grep -o 'limit: [0-9,]*' | sort -u | head -3
+      fail "$model has no free-tier quota left (HTTP 429; metric and limit above)."
+    fi
+    [ "$code" = "200" ] || fail "quota probe to $model returned HTTP $code, expected 200."
+    ;;
+  *)
+    fail "model_api '$model_api' is neither gemini/* nor google-cloud/*; preflight cannot probe it."
+    ;;
+esac
+unset KEY
 
 # 6. Kernel probe for Harbor network detection
 probe=$(docker container run --rm "$PROBE_IMG" sh -c "zcat /proc/config.gz 2>/dev/null | grep -E '^CONFIG_NFT_FIB_INET'" || true)
