@@ -81,6 +81,8 @@ CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
 
+FINALIZE = """FINAL CHECK BEFORE TIME RUNS OUT. Compare what the task requires with what you have written so far. If any required deliverable is still missing, incomplete, or not at its exact required path, write the best complete version you can of it now. If every deliverable is already complete and in place, reply with the single word DONE and nothing else; otherwise reply with a one-line list of the paths you wrote."""
+
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
 # calls are non-streaming, a max-effort response can take over 15 minutes
@@ -523,6 +525,11 @@ async def solve(session):
     summary = (
         await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
     )
+  if total is not None and time_for(WRAP_UP_SEC):
+    work.append({"role": "user", "content": FINALIZE})
+    finalize = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
+    await session.log(f"finalize: {finalize[:500]}")
+    summary = finalize or summary
   return summary or session.final_message
 
 
