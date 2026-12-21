@@ -137,13 +137,122 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " files under /tmp/ple and never inside a deliverable path. Redesign until"
     " every ratio is <= 1; never relax a limit; cite the clause you satisfy."
     " If the task has no hard numeric limits, write an empty list and a check"
-    " script that prints [] and exits 0.")
+    " script that prints [] and exits 0. Candidate limit sentences extracted"
+    " from the task files are listed after the plan: account for every numbered"
+    " candidate in ledger.json - a hard limit gets a row that carries"
+    ' "candidate": <number>; a candidate that is not a hard limit gets the row'
+    ' {"candidate": <number>, "not_hard": "<reason>"}.')
+
+GATE_UNACCOUNTED = """The hard-constraint gate found candidate limit sentences from the task files that the ledger does not account for. For every numbered candidate listed below, add to /tmp/ple/ledger.json either a hard-limit row that carries "candidate": <number>, or a row {"candidate": <number>, "not_hard": "<reason>"} when it is not a hard limit. Do not delete existing rows; never relax a limit. Then re-run /tmp/ple/check_ledger.py and make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+GATE_PACKAGE = """The hard-constraint gate found deliverable files that the task names but the delivery is missing. Create every missing file listed below at the exact path the task names (inside the delivery archive when the task requires one), with complete content - never an empty placeholder. Then re-run /tmp/ple/check_ledger.py and make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+# Deterministic recall scan (D7): extracts the task files' limit-language
+# sentences into /tmp/ple/candidates.txt, one "file:line: sentence" per row,
+# deduped, capped at 200. Runs before the worker so the ledger must account
+# for every numbered candidate.
+CANDIDATE_SCAN = """import os,re,shutil,subprocess
+os.makedirs("/tmp/ple",exist_ok=True)
+exts=(".md",".txt",".csv",".json",".yaml",".yml",".py")
+kw=re.compile(r"shall|must|maximum|minimum|not exceed|at least|no more than|no less than|limit|capacity|<=|>=|≤|≥",re.I)
+rows=[]
+seen=set()
+def scan_text(name,text):
+    for i,line in enumerate(text.splitlines(),1):
+        line=line.strip()
+        if len(line)<8 or not kw.search(line):
+            continue
+        key=(name,line[:200])
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(f"{name}:{i}: {line[:300]}")
+pdf=shutil.which("pdftotext")
+for root,dirs,files in os.walk("."):
+    dirs[:]=sorted(d for d in dirs if not d.startswith("."))
+    for f in sorted(files):
+        p=os.path.join(root,f)
+        try:
+            if os.path.getsize(p)>2000000:
+                continue
+            if f.lower().endswith(exts):
+                with open(p,encoding="utf-8",errors="replace") as h:
+                    scan_text(p.lstrip("./"),h.read())
+            elif pdf and f.lower().endswith(".pdf"):
+                r=subprocess.run([pdf,p,"-"],capture_output=True,timeout=60)
+                scan_text(p.lstrip("./"),r.stdout.decode("utf-8","replace"))
+        except Exception:
+            pass
+rows=rows[:200]
+with open("/tmp/ple/candidates.txt","w",encoding="utf-8") as h:
+    h.write("\\n".join(rows)+("\\n" if rows else ""))
+print("CANDIDATES_TOTAL=%d"%len(rows))
+print("\\n".join(rows))
+"""
+
+# Deterministic package check (D7): lists the workdir tree plus every zip's
+# contents and reports which expected deliverable filenames are absent. The
+# expected names arrive in PLE_EXPECTED (shell-safe characters only).
+PACKAGE_SCAN = """import json,os,zipfile
+expected=json.loads(os.environ.get("PLE_EXPECTED","[]"))
+avail=set()
+for root,dirs,files in os.walk("."):
+    dirs[:]=[d for d in dirs if not d.startswith(".")]
+    for f in files:
+        rel=os.path.join(root,f)
+        avail.add(f)
+        avail.add(rel.lstrip("./"))
+        if not f.lower().endswith(".zip"):
+            continue
+        try:
+            z=zipfile.ZipFile(rel)
+        except Exception:
+            continue
+        with z:
+            for n in z.namelist():
+                avail.add(os.path.basename(n))
+                avail.add(n)
+missing=[e for e in expected if e not in avail and os.path.basename(e) not in avail]
+print("PKG_MISSING="+json.dumps(missing))
+"""
+
+EXPECTED_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,8}$")
+FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,8}")
+DELIVERABLE_LINE = re.compile(r"\\b(zip|submission|deliverable)s?\\b", re.I)
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
 GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
 GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row, prints [] and exits 0 when the task has no hard numeric limits). Run it, make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+
+def expected_deliverables(task):
+  """Extracts deliverable filenames the task statement names.
+
+  Deterministic and generic: backticked names carrying an extension, plus
+  bare filenames on lines that mention zip, submission or deliverable.
+  Filtered to shell-safe characters so the list can travel through the
+  package-check command line.
+
+  Args:
+    task: The task instruction text.
+
+  Returns:
+    A list of unique filename strings, at most 50.
+  """
+  names = []
+  for match in re.finditer(r"`([^`\n]+)`", task):
+    name = match.group(1).strip()
+    if EXPECTED_SAFE.match(name) and name not in names:
+      names.append(name)
+  for line in task.splitlines():
+    if DELIVERABLE_LINE.search(line):
+      for match in FILENAME.finditer(line):
+        name = match.group(0)
+        if EXPECTED_SAFE.match(name) and name not in names:
+          names.append(name)
+  return names[:50]
 
 
 def tool(name, description, **params):
@@ -527,19 +636,47 @@ async def _solve(session):
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
+  # Deterministic recall extraction (D7): the task files' limit-language
+  # sentences, which the ledger must account for row by row. A failed
+  # extraction degrades to the D6 behavior, never crashes the run.
+  candidates_text = ""
+  cand_total = 0
+  expected = expected_deliverables(task) if LEDGER else []
+  if LEDGER:
+    try:
+      scan = await session.exec(
+          f"timeout 300 python3 - <<'PLESCAN'\n{CANDIDATE_SCAN}\nPLESCAN"
+      )
+      scan_out = str(scan.get("output", ""))
+      total_match = re.search(r"CANDIDATES_TOTAL=(\d+)", scan_out)
+      if total_match:
+        cand_total = int(total_match.group(1))
+        candidates_text = scan_out[total_match.end() :].strip("\n")
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"candidates: extraction failed: {type(exc).__name__}")
   work = conversation(
       WORKER_LEDGER if LEDGER else WORKER, session, f"{task}\n\n## Plan\n{plan}"
   )
+  if candidates_text:
+    work[-1]["content"] += (
+        "\n\n## Candidate limit sentences (account for every numbered"
+        f" candidate)\n{candidates_text}"
+    )
   summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
   gate_rounds = 0
   gate_detail = "(not run)"
+  candidates_lines = candidates_text.splitlines()
 
   async def run_gate() -> None:
     """Runs the ledger check; on a failure routes one gate redesign round.
 
     The gate is deterministic harness code, not a model verdict: it reads the
     check script's exit code, never trusts the model's account of it. A
-    crashed check is a failure, never a crash of the run.
+    crashed check is a failure, never a crash of the run. On top of the
+    script it adds two deterministic checks: recall accounting (every
+    extracted candidate must carry "candidate" in a ledger row) and the
+    package check (every filename the task names must exist in the tree or
+    inside a delivered zip).
 
     Args:
       None. Mutates `summary`, `gate_rounds`, `gate_detail` (nonlocal).
@@ -578,15 +715,71 @@ async def _solve(session):
         )
         break
       pos = out.rfind("[", 0, pos)
+    # Recall accounting: every extracted candidate must appear in the ledger,
+    # as a hard row carrying "candidate" or a {"not_hard": reason} row. An
+    # unreadable ledger accounts for nothing.
+    unaccounted = []
+    if cand_total:
+      try:
+        raw = (
+            await session.read_file(f"{LEDGER_DIR}/ledger.json")
+        ).decode("utf-8", "replace")
+        covered = set()
+        for entry in json.loads(raw):
+          if isinstance(entry, dict) and isinstance(
+              entry.get("candidate"), int
+          ):
+            covered.add(entry["candidate"])
+        unaccounted = [
+            n for n in range(1, cand_total + 1) if n not in covered
+        ]
+      except Exception:  # pylint: disable=broad-except
+        unaccounted = list(range(1, cand_total + 1))
+    # Package check: every filename the task names must exist in the tree or
+    # inside a delivered zip. An unreadable listing fails safe on the next
+    # round only through the script or accounting checks.
+    pkg_missing = []
+    if expected:
+      try:
+        listing = await session.exec(
+            f"PLE_EXPECTED='{json.dumps(expected)}' timeout 120 python3 -"
+            f" <<'PLEPKG'\n{PACKAGE_SCAN}\nPLEPKG"
+        )
+        pkg_out = str(listing.get("output", ""))
+        mark = pkg_out.rfind("PKG_MISSING=")
+        if mark != -1:
+          parsed = json.loads(pkg_out[mark + len("PKG_MISSING=") :].strip())
+          if isinstance(parsed, list):
+            pkg_missing = [str(name) for name in parsed]
+      except Exception:  # pylint: disable=broad-except
+        pass
     await session.log(
         f"gate: round={gate_rounds} rows={rows} fail={fail} missing={missing}"
+        f" unaccounted={len(unaccounted)} pkg_missing={len(pkg_missing)}"
     )
-    if code == 0 or not time_for(until(CHECK_SHARE / 2)):
+    if code == 0 and not unaccounted and not pkg_missing:
+      return
+    if not time_for(until(CHECK_SHARE / 2)):
       return
     if code == 2 or "can't open file" in out or "No such file" in out:
       message = GATE_MISSING
     else:
-      message = f"{GATE_FIX}\n\nCheck output:\n{gate_detail}"
+      parts = []
+      if code != 0:
+        parts.append(f"{GATE_FIX}\n\nCheck output:\n{gate_detail}")
+      if unaccounted:
+        listed = "\n".join(
+            f"candidate {n}: {candidates_lines[n - 1]}"
+            if n <= len(candidates_lines) else f"candidate {n}: (unknown)"
+            for n in unaccounted
+        )
+        parts.append(f"{GATE_UNACCOUNTED}\n\nUnaccounted candidates:\n{listed}")
+      if pkg_missing:
+        parts.append(
+            f"{GATE_PACKAGE}\n\nMissing deliverable files:\n"
+            + "\n".join(pkg_missing)
+        )
+      message = "\n\n".join(parts) if parts else GATE_FIX
     work.append({"role": "user", "content": message})
     # Final-message protection: graders read final_message.md, so a short or
     # empty gate-round reply must never overwrite a real summary

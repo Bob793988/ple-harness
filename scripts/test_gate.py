@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit-style checks for the D6 hard-constraint gate in harness.solve().
+"""Unit-style checks for the D6/D7 gate in harness.solve().
 
 Cases:
-1. ledger check exits 0 -> the run continues, no gate fix message,
-2. check exits 1 -> the worker receives the failing rows,
-3. check script missing -> the worker is asked to create it,
-4. LEDGER=0 -> no gate exec call at all, verifier sees the old summary view,
-5. empty ledger (prints [], exits 0) -> no gate round.
+1. ledger check exits 0, candidates accounted, package complete -> the run
+   continues, no gate fix message,
+2. candidates unaccounted in the ledger -> the worker receives the numbered
+   candidates,
+3. an expected deliverable filename missing -> the worker is asked to create
+   it,
+4. check exits 1 -> the worker receives the failing rows,
+5. check script missing -> the worker is asked to create it,
+6. LEDGER=0 -> no gate exec call at all, verifier sees the old summary view,
+7. empty candidate list and no expected filenames -> no recall or package
+   gate round.
 
 Runs without real dependencies: `openai` is stubbed, the agent loop and the
 session are fakes. harness.py is reloaded per case because LEDGER is read at
@@ -28,6 +34,7 @@ import time.
 
 import asyncio
 import importlib
+import json
 import os
 import pathlib
 import sys
@@ -61,18 +68,58 @@ MISSING_RESULT = {
     "output": "python3: can't open file"
               " '/tmp/ple/check_ledger.py': No such file or directory",
 }
-EMPTY_RESULT = {"exit_code": 0, "output": "[]"}
+CANDIDATES_OK = (
+    "CANDIDATES_TOTAL=2\n"
+    "docs/spec.md:3: The beam shall not exceed 100 kN.\n"
+    "docs/spec.md:9: Deflection must be at most L/250."
+)
+CANDIDATES_EMPTY = "CANDIDATES_TOTAL=0\n"
+LEDGER_COVERED = json.dumps([
+    {
+        "id": "L1",
+        "candidate": 1,
+        "demand": 90,
+        "limit": 100,
+        "ratio": 0.9,
+        "pass": True,
+    },
+    {
+        "id": "L2",
+        "candidate": 2,
+        "demand": 1,
+        "limit": 1,
+        "ratio": 1.0,
+        "pass": True,
+    },
+])
+LEDGER_UNCOVERED = json.dumps([
+    {"id": "L1", "demand": 90, "limit": 100, "ratio": 0.9, "pass": True},
+])
+NAMED_TASK = "`report.pdf` and `data.csv` must be delivered as one zip."
 
 
 class GateSession:
-  """Fake `taskbridge.Session` with a canned gate-check result."""
+  """Fake `taskbridge.Session` with canned gate, scan and package results."""
 
-  def __init__(self, exec_result):
-    self.instruction = "task"
+  def __init__(
+      self,
+      gate_result,
+      instruction="task",
+      cand_out=CANDIDATES_OK,
+      pkg_missing=(),
+      ledger_content=LEDGER_COVERED,
+  ):
+    self.instruction = instruction
     self.workdir = "/task"
     self.final_message = ""
-    self.exec_result = exec_result
+    self.gate_result = gate_result
+    self.cand_out = cand_out
+    self.pkg_missing = list(pkg_missing)
+    self.ledger_content = ledger_content
     self.exec_count = 0
+    self.gate_execs = 0
+    self.scan_execs = 0
+    self.pkg_execs = 0
     self.exec_commands = []
     self.logs = []
 
@@ -85,10 +132,20 @@ class GateSession:
   async def exec(self, command, timeout_sec=120):
     self.exec_count += 1
     self.exec_commands.append(command)
-    return dict(self.exec_result)
+    if "check_ledger.py" in command:
+      self.gate_execs += 1
+      return dict(self.gate_result)
+    if "PLESCAN" in command:
+      self.scan_execs += 1
+      return {"exit_code": 0, "output": self.cand_out}
+    self.pkg_execs += 1
+    return {
+        "exit_code": 0,
+        "output": "PKG_MISSING=" + json.dumps(self.pkg_missing),
+    }
 
   async def read_file(self, path):
-    return self.exec_result["output"].encode()
+    return self.ledger_content.encode()
 
 
 class AgentStub:
@@ -116,7 +173,14 @@ class AgentStub:
     return out
 
 
-def run_case(ledger_on, exec_result):
+def run_case(
+    ledger_on,
+    gate_result,
+    instruction="task",
+    cand_out=CANDIDATES_OK,
+    pkg_missing=(),
+    ledger_content=LEDGER_COVERED,
+):
   """Reloads harness with LEDGER set, runs solve(), returns (session, stub)."""
   os.environ["LEDGER"] = "1" if ledger_on else "0"
   import harness  # noqa: PLC0415
@@ -124,7 +188,13 @@ def run_case(ledger_on, exec_result):
   importlib.reload(harness)
   stub = AgentStub()
   harness.agent = stub
-  session = GateSession(exec_result)
+  session = GateSession(
+      gate_result,
+      instruction=instruction,
+      cand_out=cand_out,
+      pkg_missing=pkg_missing,
+      ledger_content=ledger_content,
+  )
   summary = asyncio.run(harness.solve(session))
   assert summary, summary
   return session, stub
@@ -133,23 +203,51 @@ def run_case(ledger_on, exec_result):
 def main():
   gate_fix_marker = "The hard-constraint gate FAILED"
   gate_missing_marker = "could not run"
+  unaccounted_marker = "does not account for"
+  package_marker = "the delivery is missing"
 
-  session, stub = run_case(True, OK_RESULT)
-  assert session.exec_count >= 1, "gate check never ran"
-  assert session.exec_count == 3, session.exec_count  # 1 + one per fix round
+  session, stub = run_case(True, OK_RESULT, instruction=NAMED_TASK)
+  assert session.scan_execs == 1, session.scan_execs
+  assert session.gate_execs == 3, session.gate_execs  # 1 + one per fix round
+  assert session.pkg_execs == 3, session.pkg_execs
   assert any("timeout 300" in c for c in session.exec_commands), (
       session.exec_commands)
+  assert any("PLE_EXPECTED=" in c for c in session.exec_commands)
   assert not any(gate_fix_marker in t for t in stub.user_texts())
   assert any("Hard-limit ledger" in t for t in stub.user_texts()), (
       "verifier must see the ledger, not the summary")
+  assert any("Candidate limit sentences" in t for t in stub.user_texts()), (
+      "the worker must receive the numbered candidates")
+  assert any(
+      "unaccounted=0" in line and "pkg_missing=0" in line
+      for line in session.logs
+  ), session.logs
+
+  session, stub = run_case(True, OK_RESULT, ledger_content=LEDGER_UNCOVERED)
+  texts = [t for t in stub.user_texts() if unaccounted_marker in t]
+  assert len(texts) == 3, len(texts)
+  assert all("candidate 2" in t for t in texts), texts[0]
+  assert any("unaccounted=2" in line for line in session.logs), session.logs
+  assert session.pkg_execs == 0, session.pkg_execs  # no expected names
+
+  session, stub = run_case(
+      True, OK_RESULT, instruction=NAMED_TASK, pkg_missing=["report.pdf"]
+  )
+  texts = [t for t in stub.user_texts() if package_marker in t]
+  assert len(texts) == 3, len(texts)
+  assert all("report.pdf" in t for t in texts), texts[0]
+  assert any("pkg_missing=1" in line for line in session.logs), session.logs
 
   session, stub = run_case(True, FAIL_RESULT)
-  assert session.exec_count == 3, session.exec_count  # capped at GATE_ROUNDS
+  assert session.gate_execs == 3, session.gate_execs  # capped at GATE_ROUNDS
   gate_texts = [t for t in stub.user_texts() if gate_fix_marker in t]
   assert len(gate_texts) == 3, len(gate_texts)
   assert all("ratio" in t and "120" in t for t in gate_texts), gate_texts[0]
-  assert any("gate: round=1 rows=1 fail=1 missing=0" in line
-             for line in session.logs), session.logs
+  assert any(
+      "gate: round=1 rows=1 fail=1 missing=0" in line
+      and "unaccounted=0" in line
+      for line in session.logs
+  ), session.logs
 
   session, stub = run_case(True, MISSING_RESULT)
   gate_texts = [t for t in stub.user_texts() if gate_missing_marker in t]
@@ -163,13 +261,15 @@ def main():
   assert any("The engineer's summary" in t for t in stub.user_texts()), (
       "LEDGER=0 must restore the summary-based verifier")
 
-  session, stub = run_case(True, EMPTY_RESULT)
-  assert session.exec_count == 3, session.exec_count  # 1 + one per fix round
-  assert not any(gate_fix_marker in t for t in stub.user_texts()), (
-      "an empty ledger must not trigger a gate round")
+  session, stub = run_case(True, OK_RESULT, cand_out=CANDIDATES_EMPTY)
+  assert session.scan_execs == 1, session.scan_execs
+  assert session.pkg_execs == 0, session.pkg_execs
+  assert session.gate_execs == 3, session.gate_execs
+  assert not any(unaccounted_marker in t for t in stub.user_texts()), (
+      "an empty candidate list must not trigger a gate round")
   assert not any(gate_missing_marker in t for t in stub.user_texts())
 
-  print("gate checks: 5/5 passed")
+  print("gate checks: 7/7 passed")
 
 
 if __name__ == "__main__":
