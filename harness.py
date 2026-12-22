@@ -85,6 +85,11 @@ MAX_FIX_ROUNDS = 2
 # harness runs the script itself and routes failures into redesign rounds.
 # LEDGER=0 restores the pre-gate behavior exactly (ablation switch).
 LEDGER = os.environ.get("LEDGER", "1") == "1"
+# Register-first feature (D8): document sweep, register-first worker prompt,
+# and the register citation gate. REGISTER=0 restores the pre-D8 behavior
+# exactly (LEDGER/D6 stays as configured).
+REGISTER = os.environ.get("REGISTER", "1") == "1"
+REGISTER_ASKED = re.compile(r"\bregister\b|compliance matrix", re.I)
 GATE_ROUNDS = 3
 LEDGER_DIR = "/tmp/ple"
 
@@ -144,6 +149,266 @@ VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete an
 GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
 GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row, prints [] and exits 0 when the task has no hard numeric limits). Run it, make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+REGISTER_WORKER = """This task requires a requirements register deliverable. Register-first rules:
+1. Before designing, open every governing document listed below in full (long public standards: only the clauses the project documents point to).
+2. Write the register deliverable first, in the columns the task names, one row per requirement: exact document, exact clause/table, value, what it binds. Register every requirement you find, including the ones that look trivially satisfied: a satisfied but unregistered requirement scores as failed.
+3. Never cite a DO_NOT_CITE document as authority.
+4. Design against the register; update it when you meet a new requirement."""
+
+REGISTER_FIX = """The requirements register does not yet account for every governing document. For each uncited document listed below: open it, add its requirements to the register deliverable, or write the reason it binds nothing to /tmp/ple/no_requirements.json. Replace any citation of a DO_NOT_CITE document with the governing document that carries the requirement. Then reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+# Document sweep (D8), lead-tested: extracts limit-language lines from every
+# readable task document (text, PDF via pdftotext, docx, xlsx, dxf), ranks
+# documents by hit count, and classifies superseded/cancelled/void/obsolete/
+# archived documents as DO_NOT_CITE. Generic: no task ids, no grader access;
+# it sees only what the agent sees.
+DOC_SCAN = r"""import html, os, re, subprocess, sys, zipfile
+
+# Deterministic document sweep. Generic: no task ids, no grader access.
+SKIP_DIRS = ("output", "templates")
+DEAD = re.compile(r"supersed|cancel|void|obsolete|archive", re.I)
+LIMIT = re.compile(r"\b(shall|must|maximum|minimum|exceed|at least|no more than|no less than|not less than|not more than|limit(?:ed|s)?|required?|allowable|cap|governs?)\b|<=|>=|≤|≥", re.I)
+LONG, LONG_KEEP, SHORT_KEEP, CAP = 100, 4, 45, 220
+
+
+def strip(x):
+  return html.unescape(re.sub(r"<[^>]+>", " ", x))
+
+
+def text(p):
+  low = p.lower()
+  if low.endswith((".md", ".txt", ".yaml", ".yml", ".json")):
+    return open(p, encoding="utf-8", errors="replace").read(400000)
+  if low.endswith(".pdf"):
+    r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=90)
+    return r.stdout.decode("utf-8", "replace")
+  if low.endswith(".docx"):
+    x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "replace")
+    x = re.sub(r"</w:tc>", " | ", x)
+    return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
+  if low.endswith(".xlsx"):
+    z = zipfile.ZipFile(p)
+    if "xl/sharedStrings.xml" not in z.namelist():
+      return ""
+    return strip(re.sub(r"</si>", "\n", z.read("xl/sharedStrings.xml").decode("utf-8", "replace")))
+  if low.endswith(".dxf"):
+    rows = open(p, encoding="utf-8", errors="replace").read(3000000).splitlines()
+    return "\n".join(rows[i + 1] for i in range(len(rows) - 1) if rows[i].strip() in ("1", "3"))
+  return None
+
+
+def scan(root="."):
+  live, dead, unread = {}, [], []
+  for r, dirs, files in os.walk(root):
+    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_DIRS)
+    for n in sorted(files):
+      p = os.path.relpath(os.path.join(r, n), root)
+      if n.startswith(".") or n.lower() in ("task.md", "readme.md", "readme.txt") or "license" in n.lower():
+        continue
+      try:
+        body = text(os.path.join(root, p))
+      except Exception:
+        unread.append(p)
+        continue
+      if body is None:
+        continue
+      if DEAD.search(p):
+        dead.append(p)
+        continue
+      seen, hits = set(), []
+      for i, line in enumerate(body.splitlines(), 1):
+        line = " ".join(line.split())
+        if len(line) >= 12 and LIMIT.search(line) and line not in seen:
+          seen.add(line)
+          hits.append((i, line[:240]))
+      live[p] = hits
+  rows = []
+  for p in sorted(live, key=lambda k: (len(live[k]) > LONG, len(live[k]))):
+    keep = LONG_KEEP if len(live[p]) > LONG else SHORT_KEEP
+    rows += [(p, i, s) for i, s in live[p][:keep]]
+  return live, dead, unread, rows
+
+
+if __name__ == "__main__":
+  live, dead, unread, rows = scan(".")
+  os.makedirs("/tmp/ple", exist_ok=True)
+  with open("/tmp/ple/candidates.txt", "w", encoding="utf-8") as h:
+    for n, (p, i, s) in enumerate(rows[:CAP], 1):
+      h.write(f"{n}. {p}:{i}: {s}\n")
+  print(f"DOCS={len(live)} DEAD={len(dead)} UNREAD={len(unread)} CANDIDATES_TOTAL={min(len(rows), CAP)} DROPPED={max(0, len(rows) - CAP)}")
+  print("GOVERNING_DOCS")
+  for p in sorted(live):
+    print(f"  {p} ({len(live[p])} limit lines{', long: consult by clause' if len(live[p]) > LONG else ''})")
+  print("DO_NOT_CITE")
+  for p in dead:
+    print("  " + p)
+"""
+
+# Register citation gate (D8): finds the newest register deliverable (csv/
+# xlsx/json, workspace outside templates/ or inside a delivered zip) and
+# checks every governing document with 1 to 100 limit lines is cited by
+# document code or file stem, case- and separator-insensitive. The governing
+# and DO_NOT_CITE document lists are embedded by the harness.
+REGISTER_SCAN = """import csv,io,json,os,re,zipfile
+governing=__GOVERNING__
+dead=__DEAD__
+
+
+def norm(s):
+  return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def keys(p):
+  stem = os.path.splitext(os.path.basename(p))[0]
+  out = {norm(stem)}
+  for tok in re.split(r"[^A-Za-z0-9]+", stem):
+    t = norm(tok)
+    if len(t) >= 2 and (any(c.isdigit() for c in t) or tok.isupper()):
+      out.add(t)
+  out.discard("")
+  return {k for k in out if len(k) >= 2}
+
+
+gkeys = {p: keys(p) for p in governing}
+dkeys = {p: keys(p) for p in dead}
+reg = None
+reg_m = -1
+for r, dirs, files in os.walk("."):
+  dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
+  for n in sorted(files):
+    low = n.lower()
+    if "register" in low and low.endswith((".csv", ".xlsx", ".json")):
+      p = os.path.join(r, n)
+      try:
+        m = os.path.getmtime(p)
+      except OSError:
+        continue
+      if m > reg_m:
+        reg, reg_m = p, m
+if reg is None:
+  for r, dirs, files in os.walk("."):
+    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
+    for n in sorted(files):
+      if not n.lower().endswith(".zip"):
+        continue
+      p = os.path.join(r, n)
+      try:
+        z = zipfile.ZipFile(p)
+      except Exception:
+        continue
+      with z:
+        best = None
+        for info in z.infolist():
+          low = os.path.basename(info.filename).lower()
+          if "register" in low and low.endswith((".csv", ".xlsx", ".json")):
+            if best is None or info.date_time > best.date_time:
+              best = info
+        if best is not None:
+          os.makedirs("/tmp/ple", exist_ok=True)
+          target = "/tmp/ple/" + os.path.basename(best.filename)
+          open(target, "wb").write(z.read(best))
+          reg = target
+          break
+rows = []
+if reg is not None:
+  low = reg.lower()
+  if low.endswith(".csv"):
+    body = open(reg, encoding="utf-8", errors="replace").read()
+    try:
+      parsed = list(csv.reader(io.StringIO(body)))
+    except Exception:
+      parsed = [line.split(",") for line in body.splitlines()]
+    rows = [" | ".join(f for f in row if f) for row in parsed]
+  elif low.endswith(".json"):
+    try:
+      data = json.load(open(reg, encoding="utf-8", errors="replace"))
+    except Exception:
+      data = []
+
+    def flat(x):
+      if isinstance(x, dict):
+        return " | ".join(flat(v) for v in x.values())
+      if isinstance(x, list):
+        return " | ".join(flat(v) for v in x)
+      return str(x)
+
+    rows = [flat(item) for item in (data if isinstance(data, list) else [data])]
+  else:
+    try:
+      z = zipfile.ZipFile(reg)
+    except Exception:
+      z = None
+    if z is not None:
+      with z:
+        if "xl/sharedStrings.xml" in z.namelist():
+          raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+          rows = [re.sub(r"<[^>]+>", " ", part) for part in raw.split("</si>")]
+rows = [r for r in rows if r.strip()]
+uncited = [p for p in governing if not any(any(k in norm(row) for k in gkeys[p]) for row in rows)]
+dead_cited = sum(1 for row in rows if any(any(k in norm(row) for k in dkeys[p]) for p in dead))
+print("REGISTER_ROWS=%d" % len(rows))
+print("REGISTER_RESULT=" + json.dumps({"file": reg, "rows": len(rows), "uncited": uncited, "dead_cited": dead_cited}))
+"""
+
+# Package check (D8): log-only. Lists the workdir tree plus every zip's
+# contents and reports which expected deliverable filenames are absent. The
+# expected names arrive in PLE_EXPECTED (shell-safe characters only).
+PACKAGE_SCAN = """import json,os,zipfile
+expected=json.loads(os.environ.get("PLE_EXPECTED","[]"))
+avail=set()
+for root,dirs,files in os.walk("."):
+    dirs[:]=[d for d in dirs if not d.startswith(".")]
+    for f in files:
+        rel=os.path.join(root,f)
+        avail.add(f)
+        avail.add(rel.lstrip("./"))
+        if not f.lower().endswith(".zip"):
+            continue
+        try:
+            z=zipfile.ZipFile(rel)
+        except Exception:
+            continue
+        with z:
+            for n in z.namelist():
+                avail.add(os.path.basename(n))
+                avail.add(n)
+missing=[e for e in expected if e not in avail and os.path.basename(e) not in avail]
+print("PKG_MISSING="+json.dumps(missing))
+"""
+
+EXPECTED_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*\.[A-Za-z0-9]{1,8}$")
+FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,8}")
+DELIVERABLE_LINE = re.compile(r"\b(zip|submission|deliverable)s?\b", re.I)
+
+
+def expected_deliverables(task):
+  """Extracts deliverable filenames the task statement names.
+
+  Deterministic and generic: backticked names carrying an extension, plus
+  bare filenames on lines that mention zip, submission or deliverable.
+  Filtered to shell-safe characters so the list can travel through the
+  package-check command line. No placeholder handling: a parameterized
+  placeholder name is logged as missing, never turned into a fix round.
+
+  Args:
+    task: The task instruction text.
+
+  Returns:
+    A list of unique filename strings, at most 50.
+  """
+  names = []
+  for match in re.finditer(r"`([^`\n]+)`", task):
+    name = match.group(1).strip()
+    if EXPECTED_SAFE.match(name) and name not in names:
+      names.append(name)
+  for line in task.splitlines():
+    if DELIVERABLE_LINE.search(line):
+      for match in FILENAME.finditer(line):
+        name = match.group(0)
+        if EXPECTED_SAFE.match(name) and name not in names:
+          names.append(name)
+  return names[:50]
 
 
 def tool(name, description, **params):
@@ -520,6 +785,8 @@ async def _solve(session):
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
   task = session.instruction
+  expected = expected_deliverables(task) if REGISTER else []
+  register_asked = REGISTER and bool(REGISTER_ASKED.search(task))
   plan = await agent(
       session,
       conversation(PLANNER, session, task),
@@ -527,12 +794,72 @@ async def _solve(session):
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
+  # Document sweep (D8, register-first): ranks the task's documents and
+  # classifies dead ones before the worker designs. A failed sweep degrades
+  # the register feature to inert, never crashes the run.
+  governing = []
+  dead_docs = []
+  candidates_text = ""
+  if register_asked:
+    try:
+      scan = await session.exec(
+          f"timeout 300 python3 - <<'PLEDOCS'\n{DOC_SCAN}\nPLEDOCS"
+      )
+      section = None
+      for line in str(scan.get("output", "")).splitlines():
+        stripped = line.strip()
+        if stripped == "GOVERNING_DOCS":
+          section = "governing"
+          continue
+        if stripped == "DO_NOT_CITE":
+          section = "dead"
+          continue
+        if section == "governing" and stripped:
+          hit = re.match(r"(.+?) \((\d+) limit lines", stripped)
+          if hit:
+            governing.append(
+                {"path": hit.group(1), "hits": int(hit.group(2))}
+            )
+        elif section == "dead" and stripped:
+          dead_docs.append(stripped)
+      try:
+        candidates_text = (
+            await session.read_file(f"{LEDGER_DIR}/candidates.txt")
+        ).decode("utf-8", "replace").strip("\n")
+      except Exception:  # pylint: disable=broad-except
+        candidates_text = ""
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"register: doc scan failed: {type(exc).__name__}")
+      governing, dead_docs, candidates_text = [], [], []
   work = conversation(
       WORKER_LEDGER if LEDGER else WORKER, session, f"{task}\n\n## Plan\n{plan}"
   )
+  if register_asked and (governing or dead_docs or candidates_text):
+    work[-1]["content"] += "\n\n" + REGISTER_WORKER
+    if governing:
+      work[-1]["content"] += (
+          "\n\n## Governing documents (open each in full before designing;"
+          " long public standards: only the clauses the project documents"
+          " point to)\n"
+          + "\n".join(
+              f"- {doc['path']} ({doc['hits']} limit lines)"
+              for doc in governing
+          )
+      )
+    if dead_docs:
+      work[-1]["content"] += (
+          "\n\n## DO_NOT_CITE - never cite these documents as authority\n"
+          + "\n".join(f"- {path}" for path in dead_docs)
+      )
+    if candidates_text:
+      work[-1]["content"] += (
+          "\n\n## Candidate requirement lines from the task documents\n"
+          + candidates_text
+      )
   summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
   gate_rounds = 0
   gate_detail = "(not run)"
+  register_rounds = 0
 
   async def run_gate() -> None:
     """Runs the ledger check; on a failure routes one gate redesign round.
@@ -581,6 +908,26 @@ async def _solve(session):
     await session.log(
         f"gate: round={gate_rounds} rows={rows} fail={fail} missing={missing}"
     )
+    # Package check (D8): deterministic, log only - a missing expected
+    # filename never triggers a fix round (placeholders would false-alarm).
+    if expected:
+      pkg_missing = []
+      try:
+        listing = await session.exec(
+            f"PLE_EXPECTED='{json.dumps(expected)}' timeout 120 python3 -"
+            f" <<'PLEPKG'\n{PACKAGE_SCAN}\nPLEPKG"
+        )
+        pkg_out = str(listing.get("output", ""))
+        mark = pkg_out.rfind("PKG_MISSING=")
+        if mark != -1:
+          parsed = json.loads(pkg_out[mark + len("PKG_MISSING=") :].strip())
+          if isinstance(parsed, list):
+            pkg_missing = [str(name) for name in parsed]
+      except Exception:  # pylint: disable=broad-except
+        pkg_missing = []
+      await session.log(
+          f"package: expected={len(expected)} missing={len(pkg_missing)}"
+      )
     if code == 0 or not time_for(until(CHECK_SHARE / 2)):
       return
     if code == 2 or "can't open file" in out or "No such file" in out:
@@ -596,7 +943,87 @@ async def _solve(session):
     if reply and len(reply) > 200:
       summary = reply
 
+  async def run_register_gate() -> None:
+    """Checks the register deliverable cites every governing document.
+
+    Deterministic: a scan script matches each governing document with 1 to
+    100 limit lines against the register's rows by document code or file
+    stem, case- and separator-insensitive. Uncited documents and rows citing
+    DO_NOT_CITE documents route into ONE fix round per run, so the gate
+    cannot loop; a failed scan only costs the log line.
+
+    Args:
+      None. Mutates `summary`, `register_rounds` (nonlocal).
+    """
+    nonlocal summary, register_rounds
+    if not register_asked:
+      return
+    forced = [
+        doc["path"] for doc in governing if 1 <= doc["hits"] <= 100
+    ]
+    if not forced and not dead_docs:
+      return
+    rows = "?"
+    uncited = []
+    dead_cited = 0
+    try:
+      script = REGISTER_SCAN.replace(
+          "__GOVERNING__", json.dumps(forced)
+      ).replace("__DEAD__", json.dumps(dead_docs))
+      check = await session.exec(
+          f"timeout 300 python3 - <<'PLEREG'\n{script}\nPLEREG"
+      )
+      out = str(check.get("output", ""))
+      count = re.search(r"REGISTER_ROWS=(\d+)", out)
+      if count:
+        rows = int(count.group(1))
+      mark = out.rfind("REGISTER_RESULT=")
+      if mark != -1:
+        parsed = json.loads(out[mark + len("REGISTER_RESULT=") :].strip())
+        uncited = [str(path) for path in parsed.get("uncited", [])]
+        dead_cited = int(parsed.get("dead_cited", 0))
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"register: check failed: {type(exc).__name__}")
+      return
+    await session.log(
+        f"register: rows={rows} docs_cited={len(forced) - len(uncited)}"
+        f" docs_uncited={len(uncited)} dead_cited={dead_cited}"
+    )
+    if not uncited and not dead_cited:
+      return
+    if register_rounds >= 1 or not time_for(until(CHECK_SHARE / 2)):
+      return
+    register_rounds += 1
+    detail = []
+    for path in uncited:
+      doc_lines = [
+          line for line in candidates_text.splitlines() if path in line
+      ]
+      detail.append(
+          f"- {path}"
+          + ("\n  " + "\n  ".join(doc_lines) if doc_lines else "")
+      )
+    message = (
+        f"{REGISTER_FIX}\n\nUncited governing documents:\n" + "\n".join(detail)
+    )
+    if dead_cited:
+      message += (
+          "\n\nThe register cites DO_NOT_CITE documents; replace those"
+          " citations with the governing documents that carry the"
+          " requirement:\n"
+          + "\n".join(f"- {path}" for path in dead_docs)
+      )
+    work.append({"role": "user", "content": message})
+    # Final-message protection: graders read final_message.md, so a short or
+    # empty register-round reply must never overwrite a real summary
+    reply = (
+        await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
+    )
+    if reply and len(reply) > 200:
+      summary = reply
+
   await run_gate()
+  await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
@@ -643,6 +1070,7 @@ async def _solve(session):
         await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
     )
     await run_gate()
+    await run_register_gate()
   if total is not None and time_for(WRAP_UP_SEC):
     work.append({"role": "user", "content": FINALIZE})
     finalize = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
