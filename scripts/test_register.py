@@ -71,6 +71,16 @@ REGISTER_TASK = (
     "Deliver a requirements register as a csv."
     " The report `summary.pdf` must be included."
 )
+# D9-B clause scan: full coverage by default, so no clause repair rounds in
+# the D8 register cases
+CLAUSE_OUT = (
+    "CLAUSE_RESULT="
+    + json.dumps(
+        {"register": "./register.csv", "rows": 4, "clauses": 10,
+         "missing": 0, "uncited_docs": []}
+    )
+    + "\nUNCOVERED\nSTATUS_STATEMENTS"
+)
 
 
 def register_out(uncited, dead_cited=0, dead_rows=()):
@@ -100,6 +110,8 @@ class GateSession:
     self.gate_execs = 0
     self.reg_execs = 0
     self.pkg_execs = 0
+    self.clause_execs = 0
+    self.clause_result = CLAUSE_OUT
     self.exec_commands = []
     self.exec_timeouts = []
     self.logs = []
@@ -122,6 +134,9 @@ class GateSession:
       if self.scan_raised:
         raise RuntimeError("evaluator unreachable")
       return {"exit_code": 0, "output": SCAN_OUT}
+    if "PLECLAUSE" in command:
+      self.clause_execs += 1
+      return {"exit_code": 0, "output": self.clause_result}
     if "PLEREG" in command:
       self.reg_execs += 1
       return {"exit_code": 0, "output": self.register_result}
