@@ -65,9 +65,9 @@ remainder.
 ```bash
 gcloud compute ssh ple-eval --project=ple-harness-518306 --zone=us-central1-a
 # on the VM:
-git -C ~/ple-harness checkout main            # eval checkout stays on main
 gcloud auth print-access-token >/dev/null && echo ADC OK   # else the create command missed --scopes=cloud-platform
-sudo bash ~/ple-harness/scripts/setup_vm.sh   # idempotent; re-run freely
+sudo bash ~/ple-harness/scripts/setup_vm.sh   # clones ~/ple and ~/ple-harness, installs docker+git+tmux; idempotent
+git -C ~/ple-harness checkout main            # eval checkout stays on main (setup clones the default branch)
 # fill MODEL_PROXY_KEY (openssl rand -hex 24) and HF_TOKEN:
 chmod 600 ~/ple-local.env && nano ~/ple-local.env
 
@@ -100,6 +100,15 @@ set -a; source ~/ple-local.env; set +a
 kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
 cd ~/ple-harness && git pull origin main && git -C ~/ple-harness log --oneline -1
 cd ~/ple
+
+# Judge: with MODEL_PROXY_URL set, eval/run.py defaults to
+# claude-opus-5-5-judge, which bills real money and must be enabled on the
+# Vertex project. Set JUDGE_MODEL for every batch (a Gemini-judge route for
+# cheap batches, the Opus judge when grading parity with the dev set
+# matters), and record which judge the batch used in the artifacts commit
+# message (step 2d).
+export JUDGE_MODEL=<judge for this batch>
+
 uv run python eval/run.py ~/ple-harness --trials 1 \
   --tasks <batch from the lead> --env-file ~/ple-local.env
 ```
@@ -114,7 +123,7 @@ a handful of ~17 GB images with the tree and cache alongside).
 ## 2d. Getting artifacts back to the Mac (no GitHub creds on the VM)
 
 ```bash
-# on the VM: note the commit the run used
+# on the VM: note the commit the run used, and the judge the batch graded with
 git -C ~/ple-harness log --oneline -1        # e.g. abc1234
 
 # on the Mac: check out that exact commit in a worktree, never the eval checkout
@@ -123,7 +132,7 @@ git -C ~/ple-harness fetch origin && \
 gcloud compute scp --recurse --zone=us-central1-a \
   ple-eval:~/ple-harness/artifacts ~/staged-artifacts
 cp -R ~/staged-artifacts/. ~/ple-harness-stage/artifacts/
-cd ~/ple-harness-stage && git add artifacts && git commit -m "artifacts: run <name> on <model>"
+cd ~/ple-harness-stage && git add artifacts && git commit -m "artifacts: run <name> on <model>, judge <judge>"
 git push origin HEAD:main                 # or a branch, per the lead
 git -C ~/ple-harness worktree remove ~/ple-harness-stage
 ```

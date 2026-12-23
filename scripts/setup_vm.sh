@@ -20,10 +20,11 @@ case "${ID:-}" in
   *) fail "supports Debian or Ubuntu only, got ${ID:-?}." ;;
 esac
 
-# 1. Docker Engine from Docker's apt repository (skipped when already present)
+# 1. Docker Engine from Docker's apt repository, plus git and tmux (a plain
+# Debian image ships without them) (skipped when already present)
 if ! command -v docker >/dev/null 2>&1; then
   apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl git tmux
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL "https://download.docker.com/linux/${ID}/gpg" \
     -o /etc/apt/keyrings/docker.asc
@@ -31,12 +32,15 @@ if ! command -v docker >/dev/null 2>&1; then
     > /etc/apt/sources.list.d/docker.list
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+    docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 fi
 systemctl is-active --quiet docker || systemctl start docker
 getent group docker >/dev/null || groupadd docker
 getent group docker | grep -qw "$USER_NAME" || usermod -aG docker "$USER_NAME"
-echo "docker: $(docker --version)"
+command -v git >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git
+command -v tmux >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux
+docker compose version >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-plugin
+echo "docker: $(docker --version); compose: $(docker compose version --short 2>/dev/null || echo missing)"
 
 # 2. uv, user-local (skipped when present)
 sudo -u "$USER_NAME" bash -c '

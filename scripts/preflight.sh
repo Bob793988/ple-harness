@@ -40,25 +40,26 @@ if [ "$IS_MAC" = "1" ]; then
   [ "$snaps" -eq 0 ] || echo "WARN: ${snaps} local TM snapshot(s) present (run: tmutil thinlocalsnapshots / 999999999999 4)."
 fi
 
-# 5. Gemini key (models list: does not consume generateContent quota)
-[ -r "$HOME/.plekey2" ] || fail "~/.plekey2 is missing."
-KEY=$(cat "$HOME/.plekey2")
-code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -H "x-goog-api-key: $KEY" https://generativelanguage.googleapis.com/v1beta/models)
-echo "key: auth HTTP $code"
-[ "$code" = "200" ] || fail "Gemini key check returned HTTP $code, expected 200."
-
-# 5b. Quota probe: ONE minimal generateContent call to the model named in
-# submission.yaml. Free-tier models carry tiny per-day quotas (3.8-flash: 20
-# requests/day), and a mid-task 429 produces a 0-file deliverable; a 429 here
-# names the quota metric and limit before the batch starts.
+# 5. Key and quota probe (Gemini only). Skipped for google-cloud/* models:
+# on the VM the credentials come from the attached service account through
+# ADC, and quota belongs to the project, not a local key file.
 script_dir=$(cd "$(dirname "$0")" && pwd)
 model_api=$(awk -F': ' '/^model_api:/ {print $2; exit}' "$script_dir/../submission.yaml")
 [ -n "$model_api" ] || fail "could not read model_api from submission.yaml."
 case "$model_api" in
   google-cloud/*)
-    echo "quota: skipped for a google-cloud model ($model_api)."
+    echo "key/quota: skipped for a google-cloud model ($model_api); ADC supplies credentials on the VM."
     ;;
   gemini/*)
+    [ -r "$HOME/.plekey2" ] || fail "~/.plekey2 is missing."
+    KEY=$(cat "$HOME/.plekey2")
+    code=$(curl -s --max-time 15 -o /dev/null -w '%{http_code}' -H "x-goog-api-key: $KEY" https://generativelanguage.googleapis.com/v1beta/models)
+    echo "key: auth HTTP $code"
+    [ "$code" = "200" ] || fail "Gemini key check returned HTTP $code, expected 200."
+    # 5b. Quota probe: ONE minimal generateContent call to the model named in
+    # submission.yaml. Free-tier models carry tiny per-day quotas (3.8-flash: 20
+    # requests/day), and a mid-task 429 produces a 0-file deliverable; a 429 here
+    # names the quota metric and limit before the batch starts.
     model=${model_api#gemini/}
     resp=$(curl -s --max-time 120 -w '\n%{http_code}' -H "x-goog-api-key: $KEY" \
       -H "Content-Type: application/json" \
@@ -79,9 +80,15 @@ case "$model_api" in
 esac
 unset KEY
 
-# 6. Kernel probe for Harbor network detection
+# 6. Kernel probe for Harbor network detection. A missing /proc/config.gz
+# (Debian VM kernels ship without it) counts as OK, matching Harbor's own
+# probe; an existing config that contradicts it is still a failure.
 probe=$(docker container run --rm "$PROBE_IMG" sh -c "zcat /proc/config.gz 2>/dev/null | grep -E '^CONFIG_NFT_FIB_INET'" || true)
 echo "probe: ${probe:-<empty>}"
-[ "$probe" = "CONFIG_NFT_FIB_INET=y" ] || fail "kernel probe did not report CONFIG_NFT_FIB_INET=y (Harbor would misreport no-network)."
+if [ -z "$probe" ]; then
+  echo "WARN: /proc/config.gz unavailable (Debian VM kernel); Harbor's own probe treats a missing config as OK."
+elif [ "$probe" != "CONFIG_NFT_FIB_INET=y" ]; then
+  fail "kernel probe did not report CONFIG_NFT_FIB_INET=y (Harbor would misreport no-network)."
+fi
 
 echo "PREFLIGHT OK - safe to launch eval."
