@@ -73,10 +73,11 @@ REGISTER_TASK = (
 )
 
 
-def register_out(uncited, dead_cited=0):
+def register_out(uncited, dead_cited=0, dead_rows=()):
   return "REGISTER_ROWS=4\nREGISTER_RESULT=" + json.dumps(
       {"file": "./register.csv", "rows": 4,
-       "uncited": uncited, "dead_cited": dead_cited}
+       "uncited": uncited, "dead_cited": dead_cited,
+       "dead_rows": list(dead_rows)}
   )
 
 
@@ -202,6 +203,34 @@ def main():
       "docs_uncited=1" in line and "docs_cited=1" in line
       for line in session.logs
   ), session.logs
+
+  # uncited documents are listed with the most limit lines first
+  session, stub = run_case(
+      REGISTER_TASK,
+      register_result=register_out(
+          ["docs/criteria.md", "docs/DC-99_memo.docx"]
+      ),
+  )
+  texts = [t for t in stub.user_texts() if fix_marker in t]
+  assert len(texts) == 1, len(texts)
+  assert texts[0].index("docs/DC-99_memo.docx") < texts[0].index(
+      "docs/criteria.md"
+  ), texts[0]
+
+  # dead citations are quoted as rows, not as a list of dead documents
+  dead_rows = (
+      "3 | DC-02_Mechanical_Rev0 | legacy maximum deflection clause",
+      "7 | old-standard-v1 | superseded wind limit",
+  )
+  session, stub = run_case(
+      REGISTER_TASK,
+      register_result=register_out([], dead_cited=2, dead_rows=dead_rows),
+  )
+  texts = [t for t in stub.user_texts() if fix_marker in t]
+  assert len(texts) == 1, len(texts)
+  assert all(row in texts[0] for row in dead_rows), texts[0]
+  assert "docs/archive-notes.txt" not in texts[0], texts[0]
+  assert any("dead_cited=2" in line for line in session.logs), session.logs
 
   session, stub = run_case("Deliver a feasibility study as `summary.pdf`.")
   assert session.doc_execs == 0, session.doc_execs

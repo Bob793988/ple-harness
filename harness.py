@@ -37,11 +37,15 @@ import taskbridge
 
 MODEL = os.environ["MODEL_NAME"]
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
-# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
+# DeepSeek-V4; xhigh for Gemini 4 Neon/Hydrogen and Gemini Helium (kit
+# 40357c9: they accept it, Argon/Carbon stop at high); high for everything
+# else. REASONING_EFFORT overrides the default.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+XHIGH_EFFORT_MODELS = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
-    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS)
+    else "xhigh" if any(m in MODEL.lower() for m in XHIGH_EFFORT_MODELS)
+    else "high"
 )
 # a fix round wraps up this long before the time limit, and a wrap-up call may
 # take as long
@@ -163,7 +167,8 @@ REGISTER_FIX = """The requirements register does not yet account for every gover
 # documents by hit count, and classifies superseded/cancelled/void/obsolete/
 # archived documents as DO_NOT_CITE. Generic: no task ids, no grader access;
 # it sees only what the agent sees.
-DOC_SCAN = r"""import html, os, re, subprocess, sys, zipfile
+DOC_SCAN = r"""
+import html, os, re, subprocess, sys, zipfile
 
 # Deterministic document sweep. Generic: no task ids, no grader access.
 SKIP_DIRS = ("output", "templates")
@@ -174,6 +179,28 @@ LONG, LONG_KEEP, SHORT_KEEP, CAP = 100, 4, 45, 220
 
 def strip(x):
   return html.unescape(re.sub(r"<[^>]+>", " ", x))
+
+
+def sheet_rows(z):
+  # rows of every sheet as "a | b | c", shared and inline strings alike
+  shared = []
+  if "xl/sharedStrings.xml" in z.namelist():
+    raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
+  out = []
+  for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    raw = z.read(name).decode("utf-8", "replace")
+    for row in re.findall(r"<row\b.*?</row>", raw, re.S):
+      cells = []
+      for attrs, body in re.findall(r"<c\b([^>]*[^/>])?>(.*?)</c>", row, re.S):
+        v = " ".join(strip(body).split())
+        if 't="s"' in attrs and v.isdigit() and int(v) < len(shared):
+          v = " ".join(shared[int(v)].split())
+        if v:
+          cells.append(v)
+      if cells:
+        out.append(" | ".join(cells))
+  return out
 
 
 def text(p):
@@ -188,10 +215,7 @@ def text(p):
     x = re.sub(r"</w:tc>", " | ", x)
     return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
   if low.endswith(".xlsx"):
-    z = zipfile.ZipFile(p)
-    if "xl/sharedStrings.xml" not in z.namelist():
-      return ""
-    return strip(re.sub(r"</si>", "\n", z.read("xl/sharedStrings.xml").decode("utf-8", "replace")))
+    return "\n".join(sheet_rows(zipfile.ZipFile(p)))
   if low.endswith(".dxf"):
     rows = open(p, encoding="utf-8", errors="replace").read(3000000).splitlines()
     return "\n".join(rows[i + 1] for i in range(len(rows) - 1) if rows[i].strip() in ("1", "3"))
@@ -250,105 +274,136 @@ if __name__ == "__main__":
 # checks every governing document with 1 to 100 limit lines is cited by
 # document code or file stem, case- and separator-insensitive. The governing
 # and DO_NOT_CITE document lists are embedded by the harness.
-REGISTER_SCAN = """import csv,io,json,os,re,zipfile
-governing=__GOVERNING__
-dead=__DEAD__
+REGISTER_SCAN = r"""
+import csv, html, io, json, os, re, zipfile
+
+# Register citation check. The harness substitutes the two lists.
+governing = __GOVERNING__
+dead = __DEAD__
 
 
-def norm(s):
-  return re.sub(r"[^a-z0-9]+", "", s.lower())
+def strip(x):
+  return html.unescape(re.sub(r"<[^>]+>", " ", x))
 
 
-def keys(p):
+def sheet_rows(z):
+  # rows of every sheet as "a | b | c", shared and inline strings alike
+  shared = []
+  if "xl/sharedStrings.xml" in z.namelist():
+    raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
+  out = []
+  for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    raw = z.read(name).decode("utf-8", "replace")
+    for row in re.findall(r"<row\b.*?</row>", raw, re.S):
+      cells = []
+      for attrs, body in re.findall(r"<c\b([^>]*[^/>])?>(.*?)</c>", row, re.S):
+        v = " ".join(strip(body).split())
+        if 't="s"' in attrs and v.isdigit() and int(v) < len(shared):
+          v = " ".join(shared[int(v)].split())
+        if v:
+          cells.append(v)
+      if cells:
+        out.append(" | ".join(cells))
+  return out
+
+
+def code(p):
+  # leading document code of a file name: "DC-02_Mechanical_..." -> [DC, 02]
+  out = []
+  for t in re.split(r"[^A-Za-z0-9]+", os.path.splitext(os.path.basename(p))[0]):
+    digit = any(c.isdigit() for c in t)
+    if not t or re.match(r"rev", t, re.I):
+      break
+    if not digit and (not t.isupper() or any(any(c.isdigit() for c in o) for o in out)):
+      break
+    out.append(t)
+  return out if len("".join(out)) >= 4 else []
+
+
+def finder(tokens):
+  # tokens in order, any separators between them, not inside a longer code
+  if not tokens:
+    return None
+  body = r"[^A-Za-z0-9]*".join(re.escape(t) for t in tokens)
+  return re.compile(r"(?<![A-Za-z0-9])" + body + r"(?![0-9])", re.I)
+
+
+def words(p):
   stem = os.path.splitext(os.path.basename(p))[0]
-  out = {norm(stem)}
-  for tok in re.split(r"[^A-Za-z0-9]+", stem):
-    t = norm(tok)
-    if len(t) >= 2 and (any(c.isdigit() for c in t) or tok.isupper()):
-      out.add(t)
-  out.discard("")
-  return {k for k in out if len(k) >= 2}
+  return [t for t in re.split(r"[^A-Za-z0-9]+", stem) if t]
 
 
-gkeys = {p: keys(p) for p in governing}
-dkeys = {p: keys(p) for p in dead}
-reg = None
-reg_m = -1
-for r, dirs, files in os.walk("."):
+def cites(p, row):
+  return any(f and f.search(row) for f in (finder(code(p)), finder(words(p))))
+
+
+def parse(name, data):
+  low = name.lower()
+  if low.endswith(".xlsx"):
+    return sheet_rows(zipfile.ZipFile(io.BytesIO(data)))
+  body = data.decode("utf-8-sig", "replace")
+  if low.endswith(".csv"):
+    return [" | ".join(f for f in r if f) for r in csv.reader(io.StringIO(body))]
+
+  def flat(x):
+    if isinstance(x, dict):
+      return " | ".join(flat(v) for v in x.values())
+    if isinstance(x, list):
+      return " | ".join(flat(v) for v in x)
+    return str(x)
+
+  x = json.loads(body)
+  if isinstance(x, dict):
+    lists = [v for v in x.values() if isinstance(v, list)]
+    x = max(lists, key=len) if lists else [x]
+  return [flat(v) for v in x]
+
+
+def is_register(n):
+  low = os.path.basename(n).lower()
+  return "register" in low and low.endswith((".csv", ".xlsx", ".json"))
+
+
+found = []  # (in a zip, mtime, label, name, bytes): the delivered zip wins
+for root, dirs, files in os.walk("."):
   dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
   for n in sorted(files):
-    low = n.lower()
-    if "register" in low and low.endswith((".csv", ".xlsx", ".json")):
-      p = os.path.join(r, n)
-      try:
-        m = os.path.getmtime(p)
-      except OSError:
-        continue
-      if m > reg_m:
-        reg, reg_m = p, m
-if reg is None:
-  for r, dirs, files in os.walk("."):
-    dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
-    for n in sorted(files):
-      if not n.lower().endswith(".zip"):
-        continue
-      p = os.path.join(r, n)
-      try:
-        z = zipfile.ZipFile(p)
-      except Exception:
-        continue
-      with z:
-        best = None
-        for info in z.infolist():
-          low = os.path.basename(info.filename).lower()
-          if "register" in low and low.endswith((".csv", ".xlsx", ".json")):
-            if best is None or info.date_time > best.date_time:
-              best = info
-        if best is not None:
-          os.makedirs("/tmp/ple", exist_ok=True)
-          target = "/tmp/ple/" + os.path.basename(best.filename)
-          open(target, "wb").write(z.read(best))
-          reg = target
-          break
-rows = []
-if reg is not None:
-  low = reg.lower()
-  if low.endswith(".csv"):
-    body = open(reg, encoding="utf-8", errors="replace").read()
+    p = os.path.join(root, n)
     try:
-      parsed = list(csv.reader(io.StringIO(body)))
+      if is_register(n):
+        found.append((0, os.path.getmtime(p), p, n, open(p, "rb").read()))
+      elif n.lower().endswith(".zip"):
+        with zipfile.ZipFile(p) as z:
+          for m in z.namelist():
+            if is_register(m):
+              found.append((1, os.path.getmtime(p), p + "!" + m, m, z.read(m)))
     except Exception:
-      parsed = [line.split(",") for line in body.splitlines()]
-    rows = [" | ".join(f for f in row if f) for row in parsed]
-  elif low.endswith(".json"):
-    try:
-      data = json.load(open(reg, encoding="utf-8", errors="replace"))
-    except Exception:
-      data = []
+      continue
+rows, label = [], None
+for _, _, label, name, data in sorted(found, key=lambda f: f[:3], reverse=True):
+  try:
+    rows = [r for r in parse(name, data) if r.strip()][1 if not name.lower().endswith(".json") else 0:]
+    break
+  except Exception:
+    rows = []
+uncited = [p for p in governing if not any(cites(p, r) for r in rows)]
+live_codes = {tuple(t.lower() for t in code(p)) for p in __ALL_LIVE__}
 
-    def flat(x):
-      if isinstance(x, dict):
-        return " | ".join(flat(v) for v in x.values())
-      if isinstance(x, list):
-        return " | ".join(flat(v) for v in x)
-      return str(x)
 
-    rows = [flat(item) for item in (data if isinstance(data, list) else [data])]
-  else:
-    try:
-      z = zipfile.ZipFile(reg)
-    except Exception:
-      z = None
-    if z is not None:
-      with z:
-        if "xl/sharedStrings.xml" in z.namelist():
-          raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
-          rows = [re.sub(r"<[^>]+>", " ", part) for part in raw.split("</si>")]
-rows = [r for r in rows if r.strip()]
-uncited = [p for p in governing if not any(any(k in norm(row) for k in gkeys[p]) for row in rows)]
-dead_cited = sum(1 for row in rows if any(any(k in norm(row) for k in dkeys[p]) for p in dead))
+def bad(p, row):
+  if re.search(r"supersed|cancel", row, re.I) or not cites(p, row):
+    return False
+  if tuple(t.lower() for t in code(p)) not in live_codes:
+    return True
+  # a live revision shares this code: only the dead revision itself is wrong
+  rev = re.search(r"rev[^A-Za-z0-9]*([A-Za-z0-9]+)", os.path.basename(p), re.I)
+  return bool(rev and re.search(r"rev[^A-Za-z0-9]*" + re.escape(rev.group(1)) + r"(?![A-Za-z0-9])", row, re.I))
+
+
+dead_rows = [r[:160] for r in rows if any(bad(p, r) for p in dead)]
 print("REGISTER_ROWS=%d" % len(rows))
-print("REGISTER_RESULT=" + json.dumps({"file": reg, "rows": len(rows), "uncited": uncited, "dead_cited": dead_cited}))
+print("REGISTER_RESULT=" + json.dumps({"file": label, "rows": len(rows), "uncited": uncited, "dead_cited": len(dead_rows), "dead_rows": dead_rows[:10]}))
 """
 
 # Package check (D8): log-only. Lists the workdir tree plus every zip's
@@ -966,10 +1021,13 @@ async def _solve(session):
     rows = "?"
     uncited = []
     dead_cited = 0
+    dead_rows = []
     try:
-      script = REGISTER_SCAN.replace(
-          "__GOVERNING__", json.dumps(forced)
-      ).replace("__DEAD__", json.dumps(dead_docs))
+      script = (
+          REGISTER_SCAN.replace("__GOVERNING__", json.dumps(forced))
+          .replace("__DEAD__", json.dumps(dead_docs))
+          .replace("__ALL_LIVE__", json.dumps([doc["path"] for doc in governing]))
+      )
       check = await session.exec(
           f"timeout 300 python3 - <<'PLEREG'\n{script}\nPLEREG"
       )
@@ -982,6 +1040,7 @@ async def _solve(session):
         parsed = json.loads(out[mark + len("REGISTER_RESULT=") :].strip())
         uncited = [str(path) for path in parsed.get("uncited", [])]
         dead_cited = int(parsed.get("dead_cited", 0))
+        dead_rows = [str(row) for row in parsed.get("dead_rows", [])][:10]
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"register: check failed: {type(exc).__name__}")
       return
@@ -994,8 +1053,10 @@ async def _solve(session):
     if register_rounds >= 1 or not time_for(until(CHECK_SHARE / 2)):
       return
     register_rounds += 1
+    hits_by_doc = {doc["path"]: doc["hits"] for doc in governing}
     detail = []
-    for path in uncited:
+    # the documents with the most limit lines first: the biggest recall loss
+    for path in sorted(uncited, key=lambda p: -hits_by_doc.get(p, 0)):
       doc_lines = [
           line for line in candidates_text.splitlines() if path in line
       ]
@@ -1006,12 +1067,11 @@ async def _solve(session):
     message = (
         f"{REGISTER_FIX}\n\nUncited governing documents:\n" + "\n".join(detail)
     )
-    if dead_cited:
+    if dead_rows:
       message += (
-          "\n\nThe register cites DO_NOT_CITE documents; replace those"
-          " citations with the governing documents that carry the"
-          " requirement:\n"
-          + "\n".join(f"- {path}" for path in dead_docs)
+          "\n\nThese register rows cite DO_NOT_CITE documents; replace each"
+          " citation with the governing document that carries the"
+          " requirement:\n" + "\n".join(f"- {row}" for row in dead_rows)
       )
     work.append({"role": "user", "content": message})
     # Final-message protection: graders read final_message.md, so a short or
