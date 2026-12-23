@@ -101,6 +101,7 @@ class GateSession:
     self.reg_execs = 0
     self.pkg_execs = 0
     self.exec_commands = []
+    self.exec_timeouts = []
     self.logs = []
 
   def time_left(self):
@@ -112,6 +113,7 @@ class GateSession:
   async def exec(self, command, timeout_sec=120):
     self.exec_count += 1
     self.exec_commands.append(command)
+    self.exec_timeouts.append(timeout_sec)
     if "check_ledger.py" in command:
       self.gate_execs += 1
       return dict(OK_RESULT)
@@ -179,6 +181,15 @@ def main():
   assert session.doc_execs == 1, session.doc_execs
   assert session.reg_execs == 3, session.reg_execs  # 1 + one per fix round
   assert session.pkg_execs == 3, session.pkg_execs
+  # the evaluator-side timeout must match the inner `timeout 300` for the
+  # document sweep and the register check (the exec default is 120 s)
+  for marker in ("PLEDOCS", "PLEREG"):
+    timeouts = [
+        t for c, t in zip(session.exec_commands, session.exec_timeouts)
+        if marker in c
+    ]
+    assert timeouts and all(t == 300 for t in timeouts), (
+        marker, list(zip(session.exec_commands, session.exec_timeouts)))
   assert not any(fix_marker in t for t in stub.user_texts())
   assert any("Register-first rules" in t for t in stub.user_texts()), (
       "worker must receive the register-first rules")
