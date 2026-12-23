@@ -96,6 +96,35 @@ REGISTER = os.environ.get("REGISTER", "1") == "1"
 REGISTER_ASKED = re.compile(r"\bregister\b|compliance matrix", re.I)
 GATE_ROUNDS = 3
 LEDGER_DIR = "/tmp/ple"
+# Clause coverage gate (D9-B): the register must name every numbered clause
+# of every live task document, not merely cite the document (D8's level).
+# The scan script ships next to harness.py and is read once at import;
+# CLAUSES=0 restores the pre-D9-B behavior (D8's register gate stays as
+# configured).
+CLAUSES = os.environ.get("CLAUSES", "1") == "1"
+try:
+  with open(
+      os.path.join(
+          os.path.dirname(os.path.abspath(__file__)), "clause_gate.py"
+      ),
+      encoding="utf-8",
+  ) as _clause_file:
+    CLAUSE_SCAN = _clause_file.read()
+except OSError:
+  CLAUSE_SCAN = ""
+# Design margin (D9-B, prompt only): the design is re-analysed on cases the
+# agent is not shown, so analysis-derived demands are designed to a fraction
+# of the limit. It never changes how the gate parses pass/fail.
+MARGIN = float(os.environ.get("MARGIN", "0.85"))
+MARGIN_PROMPT = (
+    "For strength, uplift, drift and deflection checks whose demand comes"
+    f" from your own analysis, design to a demand/limit ratio of at most"
+    f" {MARGIN:g}: the design is re-analysed on cases you are not shown."
+    " Check every load case the documents define, not only the examples."
+    " This margin does not apply to limits that are not analysis results"
+    " (budgets, counts, code minimums, exact values) or where the task says"
+    " that unused margin is penalised."
+)
 
 FINALIZE = """FINAL CHECK BEFORE TIME RUNS OUT. Compare what the task requires with what you have written so far. If any required deliverable is still missing, incomplete, or not at its exact required path, write the best complete version you can of it now. If every deliverable is already complete and in place, reply with the single word DONE and nothing else; otherwise reply with a one-line list of the paths you wrote."""
 
@@ -146,11 +175,12 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " files under /tmp/ple and never inside a deliverable path. Redesign until"
     " every ratio is <= 1; never relax a limit; cite the clause you satisfy."
     " If the task has no hard numeric limits, write an empty list and a check"
-    " script that prints [] and exits 0.")
+    " script that prints [] and exits 0. " + MARGIN_PROMPT)
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
-GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. """ + MARGIN_PROMPT + (" Reply with the complete updated summary of all deliverables, in the same"
+    " format as your previous summary.")
 
 GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row, prints [] and exits 0 when the task has no hard numeric limits). Run it, make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
@@ -158,9 +188,12 @@ REGISTER_WORKER = """This task requires a requirements register deliverable. Reg
 1. Before designing, open every governing document listed below in full (long public standards: only the clauses the project documents point to).
 2. Write the register deliverable first, in the columns the task names, one row per requirement: exact document, exact clause/table, value, what it binds. Register every requirement you find, including the ones that look trivially satisfied: a satisfied but unregistered requirement scores as failed.
 3. Never cite a DO_NOT_CITE document as authority.
-4. Design against the register; update it when you meet a new requirement."""
+4. Design against the register; update it when you meet a new requirement.
+5. Write one row per clause, not one row per document: one document per row, at most three clauses, the clause number exactly as printed."""
 
 REGISTER_FIX = """The requirements register does not yet account for every governing document. For each uncited document listed below: open it, add its requirements to the register deliverable, or write the reason it binds nothing to /tmp/ple/no_requirements.json. Replace any citation of a DO_NOT_CITE document with the governing document that carries the requirement. Then reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+
+CLAUSE_REPAIR = """The requirements register is incomplete. A requirement that is met but not registered scores as failed. For every clause listed below, open the document and read the clause. If it sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format, add a row to the register in the columns the task names. Otherwise add {"document", "clause", "reason"} to the JSON list /tmp/ple/no_requirements.json. Do the same for each uncited document, including models and drawings that fix the geometry. One document per row, at most three clauses per row, the clause number exactly as the document prints it, and only numbers that the clause itself states. Never invent a clause and never pad. Keep correct existing rows. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. When a project document points to a clause of a public standard, register that standard clause too. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
 
 # Document sweep (D8), lead-tested: extracts limit-language lines from every
 # readable task document (text, PDF via pdftotext, docx, xlsx, dxf), ranks
@@ -464,6 +497,29 @@ def expected_deliverables(task):
         if EXPECTED_SAFE.match(name) and name not in names:
           names.append(name)
   return names[:50]
+
+
+def design_gap_lines(reply):
+  """Extracts the requirement list after a reply's DESIGN_GAPS line.
+
+  Args:
+    reply: The clause-repair reply text (may be empty).
+
+  Returns:
+    The gap lines following "DESIGN_GAPS:", empty when the reply names none
+    ("DESIGN_GAPS: none") or carries no such line.
+  """
+  lines, in_gaps = [], False
+  for line in (reply or "").splitlines():
+    text = line.strip().strip("*#`>_ ").strip()
+    mark = re.match(r"DESIGN[_ ]GAPS\W*", text, re.I)
+    if mark:
+      lines, in_gaps = [], True
+      text = text[mark.end():]
+    if in_gaps and re.search(r"[A-Za-z0-9]", text):
+      lines.append(text)
+  first = lines[0].lstrip("-*0123456789.) ").lower() if lines else ""
+  return [] if re.match(r"(none|no gaps|n/a)\b", first) else lines
 
 
 def tool(name, description, **params):
@@ -916,6 +972,7 @@ async def _solve(session):
   gate_rounds = 0
   gate_detail = "(not run)"
   register_rounds = 0
+  clause_rounds = 0
 
   async def run_gate() -> None:
     """Runs the ledger check; on a failure routes one gate redesign round.
@@ -999,6 +1056,139 @@ async def _solve(session):
     )
     if reply and len(reply) > 200:
       summary = reply
+
+  async def scan_clauses():
+    """Runs clause_gate.py in the workdir and parses its output.
+
+    Returns:
+      A dict with the CLAUSE_RESULT JSON under `result` plus the `uncovered`
+      and `status` detail lines, or None when the scan printed nothing
+      parsable.
+    """
+    check = await session.exec(
+        f"timeout 300 python3 - <<'PLECLAUSE'\n{CLAUSE_SCAN}\nPLECLAUSE",
+        timeout_sec=300,
+    )
+    out = str(check.get("output", ""))
+    mark = out.rfind("CLAUSE_RESULT=")
+    if mark == -1:
+      return None
+    try:
+      result = json.loads(out[mark + len("CLAUSE_RESULT=") :].splitlines()[0])
+    except ValueError:
+      return None
+    if not isinstance(result, dict):
+      return None
+    uncovered, status, section = [], [], None
+    for line in out.splitlines():
+      stripped = line.strip()
+      if stripped == "UNCOVERED":
+        section = "uncovered"
+      elif stripped == "STATUS_STATEMENTS":
+        section = "status"
+      elif stripped.startswith("- ") and section:
+        (uncovered if section == "uncovered" else status).append(stripped[2:])
+    return {"result": result, "uncovered": uncovered, "status": status}
+
+  async def log_clauses(round_number, scan):
+    """Logs one clause scan in the fixed format.
+
+    Args:
+      round_number: 1-based scan number (1 = before any repair round).
+      scan: The dict returned by `scan_clauses`.
+    """
+    result = scan["result"]
+    await session.log(
+        f"clauses: round={round_number} rows={result.get('rows', '?')}"
+        f" clauses={result.get('clauses', '?')}"
+        f" missing={result.get('missing', '?')}"
+        f" docs_uncited={len(result.get('uncited_docs') or [])}"
+    )
+
+  async def run_clause_gate() -> None:
+    """Checks the register names every clause; runs up to 2 repair rounds.
+
+    Deterministic: the scan script lists the numbered clauses of every live
+    task document and matches them against the register's rows; a parent
+    clause counts as covered when the register names the clause itself or
+    any of its sub-clauses. Repairs run in a FRESH conversation - appending
+    to `work` would carry the long worker context into every later call -
+    and the repair reply never replaces `summary`. A second round runs only
+    when the first left more than 20% of the clauses missing and reduced
+    the count. The DESIGN_GAPS list of the first repair that reports gaps
+    is sent ONCE to the worker conversation with the usual summary
+    protection. Any exception is logged, never raised: the gate must not
+    crash the run.
+
+    Args:
+      None. Mutates `summary`, `clause_rounds` (nonlocal).
+    """
+    nonlocal summary, clause_rounds
+    if not register_asked or not CLAUSES or not CLAUSE_SCAN:
+      return
+    gaps_sent = False
+    try:
+      scan = await scan_clauses()
+      if scan is None:
+        return
+      await log_clauses(1, scan)
+      result = scan["result"]
+      initial_missing = prev_missing = int(result.get("missing") or 0)
+      total = int(result.get("clauses") or 0)
+      while prev_missing > 0 or result.get("uncited_docs"):
+        if clause_rounds >= 2 or not time_for(until(CHECK_SHARE / 2)):
+          return
+        if clause_rounds >= 1 and not (
+            prev_missing > 0.2 * total and prev_missing < initial_missing
+        ):
+          return
+        clause_rounds += 1
+        message = (
+            f"{CLAUSE_REPAIR}\n\n## Task\n{task}\n\n## Requirements register"
+            f"\n{result.get('register') or '(no register deliverable found)'}"
+            "\n\n## Uncovered clauses\n"
+            + "\n".join(f"- {line}" for line in scan["uncovered"][:150])
+            + "\n\n## Uncited documents\n"
+            + "\n".join(f"- {doc}" for doc in result.get("uncited_docs", []))
+            + "\n\n## Status statements\n"
+            + "\n".join(f"- {line}" for line in scan["status"])
+        )
+        reply = await agent(
+            session,
+            conversation(WORKER, session, message),
+            TOOLS,
+            until(CHECK_SHARE / 2),
+        )
+        scan = await scan_clauses()
+        if scan is None:
+          return
+        await log_clauses(clause_rounds + 1, scan)
+        result = scan["result"]
+        prev_missing = int(result.get("missing") or 0)
+        gaps = design_gap_lines(reply)
+        if gaps and not gaps_sent:
+          gaps_sent = True
+          await session.log(f"clauses: design_gaps={len(gaps)}")
+          work.append({
+              "role": "user",
+              "content": (
+                  "A fresh review of the requirements register found"
+                  " requirements the current design does not meet:\n"
+                  + "\n".join(f"- {gap}" for gap in gaps)
+                  + "\n\nFix them, then reply with the complete updated"
+                  " summary of all deliverables, in the same format as your"
+                  " previous summary."
+              ),
+          })
+          fix_reply = await agent(
+              session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+          )
+          # Final-message protection: graders read final_message.md, so a
+          # short or empty fix reply must never overwrite a real summary
+          if fix_reply and len(fix_reply) > 200:
+            summary = fix_reply
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"clauses: gate failed: {type(exc).__name__}")
 
   async def run_register_gate() -> None:
     """Checks the register deliverable cites every governing document.
@@ -1086,6 +1276,7 @@ async def _solve(session):
       summary = reply
 
   await run_gate()
+  await run_clause_gate()
   await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
