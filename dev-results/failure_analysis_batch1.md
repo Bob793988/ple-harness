@@ -14,7 +14,7 @@ task's `paper_score.json`, delivered by the lead; the transcript columns
 | seismic-diaphragm-shear | 0.158 | 7 | p 0.395, mean_h 0.449, **G_rate 0.000**, O' 0.589 | **hard-constraint violation (G_rate=0)** | verifier PASSed it |
 | roof-deck-design | 0.086 | 6 | p~0.21, mean_h 0.143, feasible_all **False**, O_raw 0.814 | **hard-constraint violation (G=0)** | strong optimization, infeasible; verifier PASSed it |
 | frame-extension-method | 0.216 | 31 | p 0.56, frac_full_compliance **0**, O 0.588 | **per-item compliance gaps** | no item fully compliant; spread across 31 checks |
-| heat-rejection-life-cycle-cost | 0.207 | 2 | package_ok **False**; forfeited R08 R09 R11 R12 R14; uncounted H06_max_cycles, H10_siting, H13_motor_efficiency | **wrong package/format** | analysis existed but was packaged wrong, forfeiting rubric rows |
+| heat-rejection-life-cycle-cost | 0.207 | 2 | package_ok **False**; forfeited R08 R09 R11 R12 R14; uncounted H06_max_cycles, H10_siting, H13_motor_efficiency | **requirements missing from the register deliverable** | the zip itself was fine (`S22_deliverable_format: true`); `package_ok` only means "every plant passed every hard check", and the forfeited ids are requirements absent from the register (corrected 2026-12-22) |
 | cooling-water-flush-plan | 0.000 | - | 429 quota mid-task | **quota (external, not a harness defect)** | |
 
 Seconds / model calls / FINALIZE / verifier-fix-round columns are not in
@@ -52,13 +52,19 @@ files and FAILs on any ratio > 1 or any limit missing from the ledger.
 - *Cheap test*: wind + seismic (the two G_rate=0 tasks); measure
   feasible_all / G_rate before vs after; one evening.
 
-**P0b — PACKAGE CHECK.** From heat: before any PASS, the verifier validates
-the deliverables' packaging against the task's stated format (file names,
-paths, sections the rubric names) and FAILs with the missing pieces. heat's
-analysis existed but `package_ok False` forfeited R08-R09-R11-R12-R14 and
-left three sub-scores uncounted — pure presentation loss.
-- *Expected effect*: recovers forfeited rubric items at near-zero cost.
-- *Cheap test*: re-run heat with the check; compare package_ok and score.
+**P0b — REQUIREMENTS REGISTER RECALL (corrected 2026-12-22).** The original
+"packaging" reading of heat was wrong: `package_ok=False` only means "every
+plant passed every hard check", and the zip was fine
+(`S22_deliverable_format: true`). The 16 forfeited ids are requirements
+MISSING FROM THE REGISTER DELIVERABLE — a constraint counts only if the
+design satisfies it AND the requirement is cited in the register file. Our
+register's hard-requirement recall was 0.24-0.40 across the four scored
+tasks; registering everything already satisfied would raise p by 1.3x-2.6x
+with no better engineering.
+- *Expected effect*: lifts the 0.4*p term directly; G still needs every hard
+  check to pass physically (D8 register-first targets exactly this).
+- *Cheap test*: re-run the scored tasks with the register-first prompt; log
+  `register: rows docs_cited docs_uncited dead_cited`; compare p.
 
 **P1/P2 — keep as secondary (time-to-score), gated by the ledger.** The
 checkpoint rounds (P1) and the summary-blind second verifier pass (P2) only
