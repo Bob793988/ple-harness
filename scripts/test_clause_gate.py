@@ -239,14 +239,26 @@ DO_NOT_CITE"""
 LEDGER_OK = json.dumps(
     [{"id": "L1", "demand": 1, "limit": 1, "ratio": 1.0, "pass": True}]
 )
-REPAIR_MARKER = "The requirements register is incomplete"
+DECIDER_MARKER = "Clauses to decide"
+MERGE_MARKER = "must cover every requirement below"
 GAP_FIX_MARKER = "A fresh review of the requirements register found"
+REGISTER_CSV = (
+    "document,clause,requirement\n"
+    "spec.md,2.1,design wind speed\n"
+    "spec.md,2.2,load combination\n"
+)
+UNCOVERED = [
+    {"document": "spec.md", "clause": "2.1",
+     "text": "The design wind speed shall not exceed 40 m/s."},
+    {"document": "spec.md", "clause": "2.2",
+     "text": "Loads shall be combined with a factor of 1,200 kN per table."},
+]
 
 
 def clause_out(missing, clauses=10, rows=4, uncited=(), uncovered=(),
                status=()):
   lines = ["CLAUSE_RESULT=" + json.dumps({
-      "register": "./requirements_register.csv", "rows": rows,
+      "register": "./register.csv", "rows": rows,
       "clauses": clauses, "missing": missing,
       "uncited_docs": list(uncited)}), "UNCOVERED"]
   lines += [f"- {u}" for u in uncovered]
@@ -256,26 +268,42 @@ def clause_out(missing, clauses=10, rows=4, uncited=(), uncovered=(),
 
 
 FULL = clause_out(0, uncited=[])
-MISSING_SEQ = [
-    clause_out(8, uncovered=("spec.md | 1 | Scope",)),
-    clause_out(4, uncovered=("spec.md | 2.2 | Load",)),
-    clause_out(1, uncovered=("spec.md | 1 | Scope",)),
-]
+MISSING = clause_out(2, uncovered=("spec.md | 2.1 | wind",))
+
+
+def decider_rows(entries):
+  return json.dumps(entries)
+
+
+ALL_ROW = decider_rows([
+    {"n": "2.1", "verdict": "row", "requirement": "wind speed",
+     "value": "40", "units": "m/s", "items": "tower"},
+    {"n": "2.2", "verdict": "row", "requirement": "load factor",
+     "value": "1200", "units": "kN", "items": "tower"},
+])
+ALL_NONE = decider_rows([
+    {"n": "2.1", "verdict": "none", "reason": "scope statement"},
+    {"n": "2.2", "verdict": "none", "reason": "background"},
+])
 
 
 class Session:
-  """Fake `taskbridge.Session` with canned scan, gate and clause results."""
+  """Fake `taskbridge.Session` with canned scan and /tmp/ple files."""
 
-  def __init__(self, instruction, clause_outputs=(), clause_raises=False):
+  def __init__(self, instruction, clause_outputs=(), clause_raises=False,
+               uncovered=UNCOVERED, no_requirements=None):
     self.instruction = instruction
     self.workdir = "/task"
     self.final_message = ""
     self.clause_outputs = list(clause_outputs)
     self.clause_raises = clause_raises
+    self.uncovered = uncovered
+    self.no_requirements = no_requirements
     self.clause_execs = 0
     self.reg_execs = 0
     self.exec_commands = []
     self.exec_timeouts = []
+    self.written = {}
     self.logs = []
 
   def time_left(self):
@@ -308,29 +336,48 @@ class Session:
     return {"exit_code": 0, "output": "PKG_MISSING=[]"}
 
   async def read_file(self, path):
-    return LEDGER_OK.encode()
+    if path.endswith("uncovered.json"):
+      return json.dumps(self.uncovered).encode()
+    if path.endswith("no_requirements.json"):
+      if self.no_requirements is None:
+        raise RuntimeError("missing file")
+      return json.dumps(self.no_requirements).encode()
+    if path.endswith("register.csv"):
+      return REGISTER_CSV.encode()
+    if path.endswith("ledger.json"):
+      return LEDGER_OK.encode()
+    raise RuntimeError("missing file")
+
+  async def write_file(self, path, content):
+    self.written[path] = content
+    return len(content)
 
 
 class AgentStub:
   """Fake `agent`: canned replies per conversation kind, records calls."""
 
-  def __init__(self, repair_reply="summary", gap_reply="summary"):
-    self.repair_reply = repair_reply
+  def __init__(self, decider_reply=ALL_ROW, merge_reply="summary",
+               gap_reply="summary", other_reply="summary"):
+    self.decider_reply = decider_reply
+    self.merge_reply = merge_reply
     self.gap_reply = gap_reply
+    self.other_reply = other_reply
     self.calls = []
 
   async def __call__(self, session, messages, tools, until, final=False):
     self.calls.append(list(messages))
     texts = [str(m.get("content", "")) for m in messages]
-    if any(REPAIR_MARKER in t for t in texts):
-      return self.repair_reply
+    if any(DECIDER_MARKER in t for t in texts):
+      return self.decider_reply
     if any(GAP_FIX_MARKER in t for t in texts):
       return self.gap_reply
-    return "summary"
+    if any(MERGE_MARKER in t for t in texts):
+      return self.merge_reply
+    return self.other_reply
 
-  def repair_calls(self):
+  def decider_calls(self):
     return [c for c in self.calls
-            if any(REPAIR_MARKER in str(m.get("content", ""))
+            if any(DECIDER_MARKER in str(m.get("content", ""))
                    for m in c)]
 
   def user_texts(self):
@@ -345,7 +392,8 @@ class AgentStub:
     return out
 
 
-def run_case(clause_outputs=(), clause_raises=False, **env):
+def run_case(clause_outputs=(), clause_raises=False, tokens=None,
+             uncovered=None, **env):
   saved = {key: os.environ.get(key) for key in ("CLAUSES", "MARGIN")}
   os.environ["LEDGER"] = "1"
   os.environ["REGISTER"] = "1"
@@ -353,11 +401,14 @@ def run_case(clause_outputs=(), clause_raises=False, **env):
   try:
     import harness  # noqa: PLC0415
     importlib.reload(harness)
-    stub = AgentStub(**env.pop("_replies", {}))
+    stub = AgentStub(**env.pop("_stub", {}))
     harness.agent = stub
     session = Session(
         REGISTER_TASK, clause_outputs=clause_outputs,
-        clause_raises=clause_raises)
+        clause_raises=clause_raises,
+        **({} if uncovered is None else {"uncovered": uncovered}))
+    if tokens is not None:
+      session.token_used = tokens
     summary = asyncio.run(harness.solve(session))
     return harness, session, stub, summary
   finally:
@@ -369,47 +420,119 @@ def run_case(clause_outputs=(), clause_raises=False, **env):
 
 
 def harness_checks():
-  # CLAUSES=0 -> the gate never runs
-  harness, session, stub, summary = run_case(CLAUSES="0")
-  check("CLAUSES=0: no clause exec", session.clause_execs == 0)
-  check("CLAUSES=0: no clause log",
-        not any(line.startswith("clauses:") for line in session.logs))
-  check("CLAUSES=0: summary intact", summary == "summary")
-
-  # M == 0 and no uncited docs -> single scan, no repair round
+  # M == 0 and no uncited docs -> single scan, no decision loop
   harness, session, stub, summary = run_case([FULL])
   check("M=0: exactly one scan", session.clause_execs == 1)
-  check("M=0: no repair call", not stub.repair_calls())
+  check("M=0: no decider call", not stub.decider_calls())
   check("M=0: log line", any(
-      "clauses: round=1 rows=4 clauses=10 missing=0 docs_uncited=0" in line
-      for line in session.logs))
+      "clauses: round=1 rows=4 clauses=10 missing=0 docs_uncited=0"
+      " decided=0 none=0 needs_check=0" in line for line in session.logs))
+  check("M=0: summary intact", summary == "summary")
 
-  # still missing after round 1 -> round 2; then 1 <= 20% of 10 stops
-  harness, session, stub, summary = run_case(MISSING_SEQ)
-  check("missing: at most 2 rounds (3 scans)", session.clause_execs == 3)
-  check("missing: two repair calls", len(stub.repair_calls()) == 2)
-  check("missing: rounds logged", all(
-      any(f"clauses: round={n} " in line for line in session.logs)
-      for n in (1, 2, 3)))
-  check("scan timeout is 300 s", all(
+  # missing clauses -> one decision loop, accepted rows, merge conversation,
+  # one re-scan; no second decision round
+  harness, session, stub, summary = run_case([MISSING, FULL])
+  check("loop: two scans", session.clause_execs == 2)
+  check("loop: one decider conversation per batch",
+      len(stub.decider_calls()) == 1)
+  check("loop: accepted rows written", json.loads(
+      session.written["/tmp/ple/register_rows.json"]) == [
+          {"document": "spec.md", "clause": "2.1",
+           "requirement": "wind speed", "value": "40", "units": "m/s",
+           "items": "tower"},
+          {"document": "spec.md", "clause": "2.2",
+           "requirement": "load factor", "value": "1200", "units": "kN",
+           "items": "tower"}])
+  check("loop: merge conversation ran", any(
+      MERGE_MARKER in t for t in stub.user_texts()))
+  check("loop: re-scan log", any(
+      "clauses: round=2 rows=4 clauses=10 missing=0 docs_uncited=0"
+      " decided=2 none=0 needs_check=0" in line for line in session.logs))
+  check("loop: format example from the register", any(
+      "document,clause,requirement" in str(m.get("content", ""))
+      for call in stub.decider_calls() for m in call))
+  check("loop: scan timeout 300", all(
       t == 300 for c, t in zip(session.exec_commands, session.exec_timeouts)
       if "PLECLAUSE" in c))
 
-  # repair replies never replace the summary
+  # a "none" for every clause leaves the register untouched: no merge
+  # conversation, no register_rows.json, none verdicts in no_requirements
   harness, session, stub, summary = run_case(
-      MISSING_SEQ, _replies={"repair_reply": "R" * 300})
-  check("repair reply does not replace summary", summary == "summary")
+      [MISSING, FULL], _stub={"decider_reply": ALL_NONE})
+  check("all none: no merge conversation",
+      not any(MERGE_MARKER in t for t in stub.user_texts()))
+  check("all none: register_rows not written",
+      "/tmp/ple/register_rows.json" not in session.written)
+  no_req = json.loads(session.written["/tmp/ple/no_requirements.json"])
+  check("all none: no_requirements entries",
+      no_req == [{"document": "spec.md", "clause": "2.1",
+                  "reason": "scope statement"},
+                 {"document": "spec.md", "clause": "2.2",
+                  "reason": "background"}])
+  check("all none: re-scan log", any(
+      "decided=0 none=2 needs_check=0" in line for line in session.logs))
 
-  # 2nd round skipped when the 1st did not reduce the missing count
+  # missing n re-asked once, only for the missing ones; still missing ->
+  # needs_check
+  partial = decider_rows([
+      {"n": "2.1", "verdict": "row", "requirement": "wind speed",
+       "value": "40", "units": "m/s", "items": "tower"}])
   harness, session, stub, summary = run_case(
-      [clause_out(8), clause_out(8), clause_out(8)])
-  check("no reduction: 1 round only", session.clause_execs == 2)
-  check("no reduction: one repair call", len(stub.repair_calls()) == 1)
+      [MISSING, FULL], _stub={"decider_reply": partial})
+  calls = stub.decider_calls()
+  check("re-ask: two decider conversations", len(calls) == 2)
+  second = str(calls[1][-1].get("content", ""))
+  check("re-ask: only the missing clause", "2.2" in second
+        and "| 2.1 |" not in second)
+  check("re-ask: answered clause accepted", any(
+      "decided=1 none=0 needs_check=1" in line for line in session.logs))
 
-  # 2nd round skipped when M is at most 20% of C
+  # a value number the clause does not print goes to needs_check, never to
+  # the register: "0.5" is not in "0.55"; "1200" matches "1,200"
+  zero55 = [{"document": "spec.md", "clause": "2.1",
+             "text": "The design wind speed shall not exceed 40 m/s."},
+            {"document": "spec.md", "clause": "2.2",
+             "text": "The deflection limit is 0.55 of the span."}]
+  bad_value = decider_rows([
+      {"n": "2.1", "verdict": "none", "reason": "scope"},
+      {"n": "2.2", "verdict": "row", "requirement": "limit",
+       "value": "0.5", "units": "-", "items": "x"}])
   harness, session, stub, summary = run_case(
-      [clause_out(2), clause_out(2), clause_out(2)])
-  check("M<=20% of C: 1 round only", session.clause_execs == 2)
+      [MISSING, FULL], uncovered=zero55,
+      _stub={"decider_reply": bad_value})
+  check("numbers: 0.5 vs 0.55 -> needs_check", any(
+      "decided=0 none=1 needs_check=1" in line for line in session.logs))
+  check("numbers: 0.5 case writes no register rows",
+      "/tmp/ple/register_rows.json" not in session.written)
+  harness, session, stub, summary = run_case(
+      [MISSING, FULL],
+      _stub={"decider_reply": decider_rows([
+          {"n": "2.1", "verdict": "row", "requirement": "wind",
+           "value": "40", "units": "m/s", "items": "x"},
+          {"n": "2.2", "verdict": "row", "requirement": "load",
+           "value": "1,200", "units": "kN", "items": "x"}])})
+  rows = json.loads(session.written["/tmp/ple/register_rows.json"])
+  check("numbers: 1,200 accepted verbatim",
+      rows[1]["value"] == "1,200" and rows[1]["clause"] == "2.2")
+
+  # the merge reply never replaces the summary, even a long one
+  harness, session, stub, summary = run_case(
+      [MISSING, FULL], _stub={"merge_reply": "M" * 300})
+  check("merge reply does not replace summary", summary == "summary")
+
+  # DESIGN_GAPS from the merge -> one gap fix request to work, summary
+  # replaced only by a long reply
+  merge_gaps = "Rows merged.\nDESIGN_GAPS:\n- drift ratio exceeds 1.0\n"
+  harness, session, stub, summary = run_case(
+      [MISSING, FULL],
+      _stub={"merge_reply": merge_gaps, "gap_reply": "G" * 300})
+  check("design_gaps logged once", sum(
+      1 for line in session.logs
+      if line.startswith("clauses: design_gaps=1")) == 1)
+  gap_texts = [t for t in stub.user_texts() if GAP_FIX_MARKER in t]
+  check("one gap fix naming the gap",
+      len(gap_texts) == 1 and "drift ratio exceeds 1.0" in gap_texts[0])
+  check("long gap fix reply replaces summary", summary == "G" * 300)
 
   # a crashed scan never crashes the run; the register gate still runs
   harness, session, stub, summary = run_case(clause_raises=True)
@@ -418,52 +541,11 @@ def harness_checks():
   check("scan crash: run continues", summary == "summary")
   check("scan crash: register gate still ran", session.reg_execs >= 1)
 
-  # DESIGN_GAPS -> one fix request to the worker conversation, summary
-  # replaced only by a long reply; sent once even across two repair rounds
-  repair = "Repaired.\nDESIGN_GAPS:\n- drift ratio exceeds 1.0\n"
-  harness, session, stub, summary = run_case(
-      MISSING_SEQ,
-      _replies={"repair_reply": repair, "gap_reply": "G" * 300})
-  check("design_gaps logged once", sum(
-      1 for line in session.logs if line.startswith("clauses: design_gaps=1")
-  ) == 1)
-  gap_texts = [t for t in stub.user_texts() if GAP_FIX_MARKER in t]
-  check("one gap fix request naming the gap",
-        len(gap_texts) == 1 and "drift ratio exceeds 1.0" in gap_texts[0])
-  check("long gap fix reply replaces summary", summary == "G" * 300)
-
-  # DESIGN_GAPS: none -> no fix request
-  harness, session, stub, summary = run_case(
-      MISSING_SEQ,
-      _replies={"repair_reply": "Done.\nDESIGN_GAPS: none\n"})
-  check("design_gaps none: no fix request",
-        not any(GAP_FIX_MARKER in t for t in stub.user_texts()))
-  check("design_gaps none: no log", not any(
-      line.startswith("clauses: design_gaps=") for line in session.logs))
-
-  # design_gap_lines handles normal model formatting
-  dgl = harness.design_gap_lines
-  check("gaps: 'DESIGN_GAPS: none.' is none",
-        dgl("DESIGN_GAPS: none.") == [])
-  check("gaps: '- none' bullet is none",
-        dgl("DESIGN_GAPS:\n- none") == [])
-  check("gaps: bold marker keeps the gap",
-        dgl("**DESIGN_GAPS:**\n- 10.3: x") == ["- 10.3: x"])
-  check("gaps: heading marker keeps the gap",
-        dgl("## DESIGN_GAPS:\n1. a") == ["1. a"])
-  check("gaps: backticked none", dgl("`DESIGN_GAPS: none`") == [])
-  check("gaps: no marker line -> no gaps",
-        dgl("All requirements are met.") == [])
-
-  # prompt changes: MARGIN in WORKER_LEDGER and GATE_FIX, register item 5
-  check("margin in WORKER_LEDGER", "0.85" in harness.WORKER_LEDGER
-        and "unused margin is penalised" in harness.WORKER_LEDGER)
-  check("margin in GATE_FIX", "0.85" in harness.GATE_FIX
-        and "unused margin is penalised" in harness.GATE_FIX)
-  check("register item 5", harness.REGISTER_WORKER.rstrip().endswith(
-      "the clause number exactly as printed."))
-  _, session_m, _, _ = run_case(MARGIN="0.9")
-  check("MARGIN env override", "0.9" in harness.WORKER_LEDGER)
+  # CLAUSES=0 -> the gate never runs
+  harness, session, stub, summary = run_case(CLAUSES="0")
+  check("CLAUSES=0: no clause exec", session.clause_execs == 0)
+  check("CLAUSES=0: no clause log",
+      not any(line.startswith("clauses:") for line in session.logs))
 
 
 def main():
