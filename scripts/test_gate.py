@@ -74,6 +74,7 @@ class GateSession:
     self.exec_result = exec_result
     self.exec_count = 0
     self.exec_commands = []
+    self.exec_timeouts = []
     self.logs = []
 
   def time_left(self):
@@ -85,6 +86,7 @@ class GateSession:
   async def exec(self, command, timeout_sec=120):
     self.exec_count += 1
     self.exec_commands.append(command)
+    self.exec_timeouts.append(timeout_sec)
     return dict(self.exec_result)
 
   async def read_file(self, path):
@@ -139,6 +141,13 @@ def main():
   assert session.exec_count == 3, session.exec_count  # 1 + one per fix round
   assert any("timeout 300" in c for c in session.exec_commands), (
       session.exec_commands)
+  # the evaluator-side timeout must match the inner `timeout 300`, which the
+  # exec default of 120 s would otherwise override
+  assert all(
+      t == 300
+      for c, t in zip(session.exec_commands, session.exec_timeouts)
+      if "check_ledger.py" in c
+  ), list(zip(session.exec_commands, session.exec_timeouts))
   assert not any(gate_fix_marker in t for t in stub.user_texts())
   assert any("Hard-limit ledger" in t for t in stub.user_texts()), (
       "verifier must see the ledger, not the summary")

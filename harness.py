@@ -858,7 +858,8 @@ async def _solve(session):
   if register_asked:
     try:
       scan = await session.exec(
-          f"timeout 300 python3 - <<'PLEDOCS'\n{DOC_SCAN}\nPLEDOCS"
+          f"timeout 300 python3 - <<'PLEDOCS'\n{DOC_SCAN}\nPLEDOCS",
+          timeout_sec=300,
       )
       section = None
       for line in str(scan.get("output", "")).splitlines():
@@ -932,7 +933,8 @@ async def _solve(session):
     gate_rounds += 1
     try:
       result = await session.exec(
-          f"timeout 300 python3 {LEDGER_DIR}/check_ledger.py"
+          f"timeout 300 python3 {LEDGER_DIR}/check_ledger.py",
+          timeout_sec=300,
       )
     except Exception as exc:  # pylint: disable=broad-except
       result = {"exit_code": 1, "output": f"the gate check crashed: {exc}"}
@@ -1029,7 +1031,8 @@ async def _solve(session):
           .replace("__ALL_LIVE__", json.dumps([doc["path"] for doc in governing]))
       )
       check = await session.exec(
-          f"timeout 300 python3 - <<'PLEREG'\n{script}\nPLEREG"
+          f"timeout 300 python3 - <<'PLEREG'\n{script}\nPLEREG",
+          timeout_sec=300,
       )
       out = str(check.get("output", ""))
       count = re.search(r"REGISTER_ROWS=(\d+)", out)
