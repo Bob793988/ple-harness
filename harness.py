@@ -31,6 +31,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 
 import openai
 import taskbridge
@@ -125,6 +126,41 @@ MARGIN_PROMPT = (
     " (budgets, counts, code minimums, exact values) or where the task says"
     " that unused margin is penalised."
 )
+# Harness-run design-space search (D10-A): the worker states the design
+# space and the evaluator; harness code runs search_runner.py over them, so
+# the objective is optimized by search, not by hand-picked values. The
+# runner script ships next to harness.py and is read once at import;
+# SEARCH=0 restores the pre-D10-A behavior exactly.
+SEARCH = os.environ.get("SEARCH", "1") == "1"
+SEARCH_KEYWORD = re.compile(
+    r"highest|lowest|maximi[sz]e|minimi[sz]e|optimi|least[- ]cost"
+    r"|net savings|economical|installed cost",
+    re.I,
+)
+try:
+  with open(
+      os.path.join(
+          os.path.dirname(os.path.abspath(__file__)), "search_runner.py"
+      ),
+      encoding="utf-8",
+  ) as _search_file:
+    SEARCH_RUNNER = _search_file.read()
+except OSError:
+  SEARCH_RUNNER = ""
+SEARCH_WORKER = (
+    " If the task or its criteria ask for the best, highest, lowest or"
+    " least-cost design, or reward a lower cost, do not pick values by"
+    " hand. Write /tmp/ple/evaluate.py with evaluate(problem, x) returning"
+    ' {"feasible": bool, "objective": float, "ratios": {limit name:'
+    " demand/limit}}, computed from the source data with every hard limit"
+    ' included, and /tmp/ple/space.json: {"problems": [{"name", "goal":'
+    ' "max" or "min", "variables": [{"name", "options": [...]} or {"name",'
+    ' "min", "max", "step"}], "current": {variable: value}}]}. One problem'
+    " per independently designed item. Use the whole range the documents"
+    " allow: every catalogue model, every option, every count. \"current\""
+    " is the delivered design. The harness will search this space."
+)
+SEARCH_REQUEST = """The harness will search this task's design space, but the two files it needs are missing. Write /tmp/ple/evaluate.py with evaluate(problem, x) returning {"feasible": bool, "objective": float, "ratios": {limit name: demand/limit}}, computed from the source data with every hard limit included, and /tmp/ple/space.json with the design space: {"problems": [{"name", "goal": "max" or "min", "variables": [{"name", "options": [...]} or {"name", "min", "max", "step"}], "current": {variable: value}}]}, one problem per independently designed item, the whole range the documents allow, and "current" set to the delivered design. Then reply with your updated summary. If this task has no design space worth searching, reply with the single line NO_OBJECTIVE."""
 
 FINALIZE = """FINAL CHECK BEFORE TIME RUNS OUT. Compare what the task requires with what you have written so far. If any required deliverable is still missing, incomplete, or not at its exact required path, write the best complete version you can of it now. If every deliverable is already complete and in place, reply with the single word DONE and nothing else; otherwise reply with a one-line list of the paths you wrote."""
 
@@ -175,7 +211,8 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " files under /tmp/ple and never inside a deliverable path. Redesign until"
     " every ratio is <= 1; never relax a limit; cite the clause you satisfy."
     " If the task has no hard numeric limits, write an empty list and a check"
-    " script that prints [] and exits 0. " + MARGIN_PROMPT)
+    " script that prints [] and exits 0. " + MARGIN_PROMPT
+    + (SEARCH_WORKER if SEARCH else ""))
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
@@ -520,6 +557,30 @@ def design_gap_lines(reply):
       lines.append(text)
   first = lines[0].lstrip("-*0123456789.) ").lower() if lines else ""
   return [] if re.match(r"(none|no gaps|n/a)\b", first) else lines
+
+
+def search_gap(result):
+  """Computes the delivered design's gap to the search's best, in percent.
+
+  Args:
+    result: One SEARCH_RESULT JSON dict from search_runner.py.
+
+  Returns:
+    A float, positive when the best is better than the delivered design,
+    or None when either objective is missing, non-numeric or zero.
+  """
+  best = result.get("objective")
+  current = result.get("current_objective")
+  if not isinstance(best, (int, float)) or not isinstance(
+      current, (int, float)
+  ):
+    return None
+  best, current = float(best), float(current)
+  if abs(best) < 1e-12:
+    return None
+  if result.get("goal") == "min":
+    return (current - best) / abs(best) * 100
+  return (best - current) / abs(best) * 100
 
 
 def tool(name, description, **params):
@@ -973,6 +1034,232 @@ async def _solve(session):
   gate_detail = "(not run)"
   register_rounds = 0
   clause_rounds = 0
+  search_rounds = 0
+  search_messages = 0
+
+  async def sweep_search():
+    """Runs one search sweep: `list`, then every problem (max 6).
+
+    Returns:
+      A list of entries, one per problem: {"name", "result"} with the
+      SEARCH_RESULT JSON dict, or {"name", "error"} when the runner listed
+      nothing usable or the run failed.
+    """
+    names = []
+    out = ""
+    try:
+      listing = await session.exec(
+          f"timeout 295 python3 {LEDGER_DIR}/search_runner.py list",
+          timeout_sec=300,
+      )
+      out = str(listing.get("output", ""))
+      mark = out.rfind("SEARCH_PROBLEMS=")
+      if mark != -1:
+        parsed = json.loads(
+            out[mark + len("SEARCH_PROBLEMS=") :].splitlines()[0]
+        )
+        if isinstance(parsed, list):
+          names = [str(name) for name in parsed][:6]
+    except Exception as exc:  # pylint: disable=broad-except
+      return [{"name": "?", "error": f"{type(exc).__name__}: {exc}"[:200]}]
+    if not names:
+      mark = out.rfind("SEARCH_ERROR=")
+      error = (
+          out[mark:].splitlines()[0][:200]
+          if mark != -1
+          else "the runner listed no problems"
+      )
+      return [{"name": "?", "error": error}]
+    entries = []
+    for name in names:
+      try:
+        result = await session.exec(
+            f"timeout 295 python3 {LEDGER_DIR}/search_runner.py run"
+            f" {shlex.quote(name)} 260",
+            timeout_sec=300,
+        )
+        out = str(result.get("output", ""))
+        mark = out.rfind("SEARCH_RESULT=")
+        if mark != -1:
+          try:
+            entries.append({
+                "name": name,
+                "result": json.loads(
+                    out[mark + len("SEARCH_RESULT=") :].splitlines()[0]
+                ),
+            })
+            continue
+          except ValueError:
+            pass
+        mark = out.rfind("SEARCH_ERROR=")
+        entries.append({
+            "name": name,
+            "error": (
+                out[mark:].splitlines()[0][:200]
+                if mark != -1
+                else out[-200:]
+            ),
+        })
+      except Exception as exc:  # pylint: disable=broad-except
+        entries.append(
+            {"name": name, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        )
+    return entries
+
+  async def log_search(entry):
+    """Logs one problem's search outcome in the fixed format."""
+    result = entry.get("result")
+
+    def value(v):
+      return f"{v:g}" if isinstance(v, (int, float)) else "-"
+
+    if result is None:
+      await session.log(
+          f"search: round={search_rounds} problem={entry['name']} mode=-"
+          f" evals=- feasible=- current=- best=- gap=-"
+          f" ({str(entry.get('error', ''))[:120]})"
+      )
+      return
+    gap = search_gap(result)
+    await session.log(
+        f"search: round={search_rounds} problem={entry['name']}"
+        f" mode={result.get('mode', '-')}"
+        f" evals={result.get('evaluations', '-')}"
+        f" feasible={bool(result.get('feasible'))}"
+        f" current={value(result.get('current_objective'))}"
+        f" best={value(result.get('objective'))}"
+        f" gap={'-' if gap is None else f'{gap:.1f}%'}"
+    )
+
+  def search_message(entries):
+    """Builds the ONE per-sweep fix message covering every problem.
+
+    Args:
+      entries: The list returned by `sweep_search`.
+
+    Returns:
+      The message text, or None when no problem needs a message.
+    """
+    parts = []
+    for entry in entries:
+      name = entry["name"]
+      result = entry.get("result")
+      if result is None:
+        parts.append(
+            f"## Problem {name}\nThe search failed: {entry['error']}\n"
+            "Fix /tmp/ple/evaluate.py and /tmp/ple/space.json."
+        )
+        continue
+      gap = search_gap(result)
+      if not result.get("feasible"):
+        rejected = result.get("rejected_by") or {}
+        counts = (
+            ", ".join(f"{k}: {v}" for k, v in rejected.items())
+            or "none recorded"
+        )
+        parts.append(
+            f"## Problem {name}\nNo feasible point found. Limits most often"
+            f" rejected: {counts}. Check whether a limit, a unit or a range"
+            " in /tmp/ple/space.json is wrong, or widen the space."
+        )
+      elif (
+          result.get("current_feasible") is not True
+          or not isinstance(result.get("current_objective"), (int, float))
+      ):
+        parts.append(
+            f"## Problem {name}\nThe evaluator and the deliverables disagree:"
+            " for the delivered design the evaluator gives"
+            f" {result.get('current_objective')!r}. Find which one is wrong"
+            " and make them agree."
+        )
+      elif gap is not None and gap > 0.5:
+        parts.append(
+            f"## Problem {name}\nA better design exists: the delivered design"
+            f" scores {result['current_objective']:g}, the search found"
+            f" {result['objective']:g} (gap {gap:.1f}%). Best values:"
+            f" {json.dumps(result.get('x'))}. Confirm it with the full"
+            " calculation, rebuild ALL deliverables on it, and update"
+            ' "current" in /tmp/ple/space.json.'
+        )
+    if not parts:
+      return None
+    return (
+        "The design-space search found gaps the deliverables must close:\n\n"
+        + "\n\n".join(parts)
+    )
+
+  async def run_search() -> None:
+    """Searches the worker's stated design space; routes gaps into fixes.
+
+    The worker writes /tmp/ple/evaluate.py and /tmp/ple/space.json; harness
+    code runs search_runner.py over them, so the objective is optimized by
+    search, not by hand-picked values. At most 3 sweeps and 2 messages to
+    `work` in total, the initial file request included. Every sweep and
+    message is time-guarded so finalising is never blocked; a remaining gap
+    is visible in the last sweep's log lines. Any exception is logged,
+    never raised, and a search reply never replaces `summary` under 200
+    characters.
+
+    Args:
+      None. Mutates `summary`, `search_rounds`, `search_messages`.
+    """
+    nonlocal summary, search_rounds, search_messages
+    if not SEARCH or not SEARCH_RUNNER:
+      return
+    try:
+      try:
+        await session.read_file(f"{LEDGER_DIR}/space.json")
+      except Exception:  # pylint: disable=broad-except
+        if not SEARCH_KEYWORD.search(task):
+          return
+        if search_messages >= 2 or not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_messages += 1
+        work.append({"role": "user", "content": SEARCH_REQUEST})
+        reply = await agent(
+            session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+        )
+        if reply and len(reply) > 200:
+          summary = reply
+        if "NO_OBJECTIVE" in (reply or ""):
+          return
+        try:
+          await session.read_file(f"{LEDGER_DIR}/space.json")
+        except Exception:  # pylint: disable=broad-except
+          return
+      await session.write_file(
+          f"{LEDGER_DIR}/search_runner.py", SEARCH_RUNNER
+      )
+      while search_rounds < 3:
+        if not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_rounds += 1
+        entries = await sweep_search()
+        for entry in entries:
+          await log_search(entry)
+        done = all(
+            (result := entry.get("result")) is not None
+            and result.get("feasible")
+            and (gap := search_gap(result)) is not None
+            and gap <= 0.5
+            for entry in entries
+        )
+        if done or search_messages >= 2:
+          return
+        message = search_message(entries)
+        if message is None or not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_messages += 1
+        work.append({"role": "user", "content": message})
+        reply = await agent(
+            session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+        )
+        # Final-message protection: graders read final_message.md, so a
+        # short or empty fix reply must never overwrite a real summary
+        if reply and len(reply) > 200:
+          summary = reply
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"search: failed: {type(exc).__name__}")
 
   async def run_gate() -> None:
     """Runs the ledger check; on a failure routes one gate redesign round.
@@ -1275,6 +1562,7 @@ async def _solve(session):
     if reply and len(reply) > 200:
       summary = reply
 
+  await run_search()
   await run_gate()
   await run_clause_gate()
   await run_register_gate()
