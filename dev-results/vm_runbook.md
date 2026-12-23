@@ -10,16 +10,12 @@ console before relying on it.
 ## 1a. Create the VM
 
 ```bash
-# service account (ADC comes from the metadata server; no key files on the VM)
-gcloud iam service-accounts create ple-eval --project=ple-harness-518306
-gcloud projects add-iam-policy-binding ple-harness-518306 \
-  --member=serviceAccount:ple-eval@ple-harness-518306.iam.gserviceaccount.com \
-  --role=roles/aiplatform.user
-
+# the service account ple-eval already exists with roles/aiplatform.user and
+# the budget alert is set (2026-12-22) - nothing to provision there
 gcloud compute instances create ple-eval \
   --project=ple-harness-518306 --zone=us-central1-a \
   --machine-type=e2-standard-8 \
-  --boot-disk-size=300GB --boot-disk-type=pd-balanced \
+  --boot-disk-size=240GB --boot-disk-type=pd-balanced \
   --image-family=debian-12 --image-project=debian-cloud \
   --service-account=ple-eval@ple-harness-518306.iam.gserviceaccount.com \
   --scopes=cloud-platform
@@ -40,34 +36,38 @@ Vertex** even though the role binding is correct.
   tokens through Application Default Credentials (the metadata server) —
   `kit/model_proxy/start.sh` needs no key file and no
   `gcloud auth application-default login` on the VM.
-- **Disk**: 300 GB `pd-balanced` holds roughly a dozen ~17 GB world images;
-  prune between batches (step 2).
+- **Disk**: 240 GB `pd-balanced` (trial quota `SSD_TOTAL_GB` is 250 — 240
+  leaves headroom) holds a small group of ~17 GB world images at a time;
+  run world-image tasks in small groups and **remove each group's images
+  before pulling the next** (`docker image rm ...` / `docker builder prune
+  -af`, then re-check `df -h /`).
 
-## 1f. Free-trial quota check (before creating)
+## 1f. Free-trial quota (verified 2026-12-22)
 
-Trial accounts cap compute per region (the
-[free tier doc](https://cloud.google.com/free/docs/free-cloud-features) lists
-the current vCPU caps). Verify the live number, not this doc:
+The trial's live caps are: `E2_CPUS` **8**, `CPUS_ALL_REGIONS` **12**,
+`SSD_TOTAL_GB` **250**. `e2-standard-8` (8 vCPU) fits `E2_CPUS` exactly, so
+create no other E2 instance alongside it, and the 240 GB pd-balanced disk
+stays under `SSD_TOTAL_GB`. Re-verify with:
 
 ```bash
 gcloud compute regions describe us-central1 \
   --project=ple-harness-518306 \
-  --format='table(quotas.metric,quotas.limit,quotas.usage)' | grep -i -B1 -A2 CPUS
+  --format='table(quotas.metric,quotas.limit,quotas.usage)' | grep -i -E 'CPUS|SSD'
 ```
 
-`CPUS` usage + 8 must stay under the limit. If the trial caps below 8 vCPU,
-fall back to `e2-standard-4` (4 vCPU / 16 GB): world tasks then run one at a
-time with `--trials 1` (which the batch plan does anyway) and the proxy plus
-judge fit in the remainder.
+If a cap changes and 8 vCPU no longer fits, fall back to `e2-standard-4`
+(4 vCPU / 16 GB): world tasks then run one at a time with `--trials 1`
+(which the batch plan does anyway) and the proxy plus judge fit in the
+remainder.
 
 ## 2. First boot, setup, preflight
 
 ```bash
 gcloud compute ssh ple-eval --project=ple-harness-518306 --zone=us-central1-a
 # on the VM:
-git -C ~/ple-harness checkout main            # eval checkout stays on main
 gcloud auth print-access-token >/dev/null && echo ADC OK   # else the create command missed --scopes=cloud-platform
-sudo bash ~/ple-harness/scripts/setup_vm.sh   # idempotent; re-run freely
+sudo bash ~/ple-harness/scripts/setup_vm.sh   # clones ~/ple and ~/ple-harness, installs docker+git+tmux; idempotent
+git -C ~/ple-harness checkout main            # eval checkout stays on main (setup clones the default branch)
 # fill MODEL_PROXY_KEY (openssl rand -hex 24) and HF_TOKEN:
 chmod 600 ~/ple-local.env && nano ~/ple-local.env
 
@@ -100,18 +100,30 @@ set -a; source ~/ple-local.env; set +a
 kit/model_proxy/start.sh > /tmp/model_proxy.log 2>&1 &
 cd ~/ple-harness && git pull origin main && git -C ~/ple-harness log --oneline -1
 cd ~/ple
+
+# Judge: with MODEL_PROXY_URL set, eval/run.py defaults to
+# claude-opus-5-5-judge, which bills real money and must be enabled on the
+# Vertex project. Set JUDGE_MODEL for every batch (a Gemini-judge route for
+# cheap batches, the Opus judge when grading parity with the dev set
+# matters), and record which judge the batch used in the artifacts commit
+# message (step 2d).
+export JUDGE_MODEL=<judge for this batch>
+
 uv run python eval/run.py ~/ple-harness --trials 1 \
   --tasks <batch from the lead> --env-file ~/ple-local.env
 ```
 
 SSH drops kill nothing: the proxy and the run live in the tmux session. Keep
-one task per batch (lead-sized); prune Docker between world-image tasks:
-`docker builder prune -af` when the disk check warns.
+one task per batch (lead-sized). World-image tasks run in **small groups**:
+pull one group's images, run the group, then **remove the group's images and
+prune Docker before pulling the next** (`docker image rm ...`,
+`docker builder prune -af`, re-check `df -h /` — the 240 GB disk holds only
+a handful of ~17 GB images with the tree and cache alongside).
 
 ## 2d. Getting artifacts back to the Mac (no GitHub creds on the VM)
 
 ```bash
-# on the VM: note the commit the run used
+# on the VM: note the commit the run used, and the judge the batch graded with
 git -C ~/ple-harness log --oneline -1        # e.g. abc1234
 
 # on the Mac: check out that exact commit in a worktree, never the eval checkout
@@ -120,7 +132,7 @@ git -C ~/ple-harness fetch origin && \
 gcloud compute scp --recurse --zone=us-central1-a \
   ple-eval:~/ple-harness/artifacts ~/staged-artifacts
 cp -R ~/staged-artifacts/. ~/ple-harness-stage/artifacts/
-cd ~/ple-harness-stage && git add artifacts && git commit -m "artifacts: run <name> on <model>"
+cd ~/ple-harness-stage && git add artifacts && git commit -m "artifacts: run <name> on <model>, judge <judge>"
 git push origin HEAD:main                 # or a branch, per the lead
 git -C ~/ple-harness worktree remove ~/ple-harness-stage
 ```
@@ -138,23 +150,25 @@ gcloud compute instances stop ple-eval    # when idle; start with ... start
 ```
 
 - A stopped VM bills **nothing** for vCPU or RAM.
-- The **boot disk still bills while stopped**: 300 GB pd-balanced ≈ $12/month
-  ≈ $0.40/day. Keep the disk; deleting it means a 30-minute rebuild per run.
+- The **boot disk still bills while stopped**: 240 GB pd-balanced ≈ $9.6/month
+  ≈ $0.32/day. Keep the disk; deleting it means a 30-minute rebuild per run.
 - The default ephemeral external IP is free while stopped (a *static* IP
   bills — do not reserve one).
-- Opus/Vertex **token spend is separate** and governed by the pilot budget
-  (alert $20, hard stop $30).
+- **Gemini/Claude (Vertex) token spend is NOT covered by the $300 trial
+  credit** — the credit pays for VM charges only. Token spend bills
+  separately, governed by the pilot budget (alert $20, hard stop $30).
 
 ## 3. Estimated cost — 48-hour final run (indicative, verify before launch)
 
 | Item | Rate (indicative) | Source | 48 h |
 |---|---|---|---|
 | `e2-standard-8` on-demand, us-central1 | ~$0.27/h | [Compute pricing](https://cloud.google.com/compute/all-pricing) | ~$13.00 |
-| 300 GB `pd-balanced` | ~$0.040/GB-month (~$0.40/day) | [Disk pricing](https://cloud.google.com/compute/disks-image-pricing) | ~$0.79 |
+| 240 GB `pd-balanced` | ~$0.040/GB-month (~$0.32/day) | [Disk pricing](https://cloud.google.com/compute/disks-image-pricing) | ~$0.64 |
 | Egress (artifacts, ~512 MiB once) | first ~100 GB free, then ~$0.12/GB | [Network pricing](https://cloud.google.com/vpc/network-pricing) | ~$0.05 |
-| **VM total** | | | **~$13.8 (≈350k VND)** |
+| **VM total** | | | **~$13.7 (≈330k VND)** |
 
-Budget fit: the run fits the 800k–1M VND envelope (~$31–39) roughly three
-times over, leaving room for the Opus pilot, idle disk between batches
-(~$0.40/day), and one re-run. The $300 trial credits absorb all of it while
-they last.
+Budget fit: the VM part of the run fits the 800k–1M VND envelope (~$31–39)
+roughly three times over, leaving room for idle disk between batches
+(~$0.32/day) and one re-run. The $300 trial credit covers **VM charges
+only**; Gemini/Claude token spend on Vertex is not covered by the credit and
+bills separately under the pilot budget.
