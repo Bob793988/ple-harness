@@ -509,19 +509,17 @@ def design_gap_lines(reply):
     The gap lines following "DESIGN_GAPS:", empty when the reply names none
     ("DESIGN_GAPS: none") or carries no such line.
   """
-  lines = []
-  in_gaps = False
+  lines, in_gaps = [], False
   for line in (reply or "").splitlines():
-    stripped = line.strip()
-    if stripped.upper().startswith("DESIGN_GAPS"):
-      in_gaps = True
-      rest = stripped[len("DESIGN_GAPS"):].lstrip(" :").strip()
-      if rest and rest.lower() != "none":
-        lines.append(rest)
-      continue
-    if in_gaps and stripped:
-      lines.append(stripped)
-  return lines
+    text = line.strip().strip("*#`>_ ").strip()
+    mark = re.match(r"DESIGN[_ ]GAPS\W*", text, re.I)
+    if mark:
+      lines, in_gaps = [], True
+      text = text[mark.end():]
+    if in_gaps and re.search(r"[A-Za-z0-9]", text):
+      lines.append(text)
+  first = lines[0].lstrip("-*0123456789.) ").lower() if lines else ""
+  return [] if re.match(r"(none|no gaps|n/a)\b", first) else lines
 
 
 def tool(name, description, **params):

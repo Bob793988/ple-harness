@@ -441,6 +441,20 @@ def harness_checks():
   check("design_gaps none: no log", not any(
       line.startswith("clauses: design_gaps=") for line in session.logs))
 
+  # design_gap_lines handles normal model formatting
+  dgl = harness.design_gap_lines
+  check("gaps: 'DESIGN_GAPS: none.' is none",
+        dgl("DESIGN_GAPS: none.") == [])
+  check("gaps: '- none' bullet is none",
+        dgl("DESIGN_GAPS:\n- none") == [])
+  check("gaps: bold marker keeps the gap",
+        dgl("**DESIGN_GAPS:**\n- 10.3: x") == ["- 10.3: x"])
+  check("gaps: heading marker keeps the gap",
+        dgl("## DESIGN_GAPS:\n1. a") == ["1. a"])
+  check("gaps: backticked none", dgl("`DESIGN_GAPS: none`") == [])
+  check("gaps: no marker line -> no gaps",
+        dgl("All requirements are met.") == [])
+
   # prompt changes: MARGIN in WORKER_LEDGER and GATE_FIX, register item 5
   check("margin in WORKER_LEDGER", "0.85" in harness.WORKER_LEDGER
         and "unused margin is penalised" in harness.WORKER_LEDGER)
