@@ -36,7 +36,7 @@ STATUS = re.compile(r"supersed|cancelled|obsolete|not adopted|for reference only
 # more clauses than this is a published standard: consulted, not enumerated
 LONG_DOC_CHARS = 60000
 BINARY = (".ifc", ".rvt", ".ply", ".las", ".laz", ".e57", ".step", ".stp")
-CAP, TEXT = 150, 170
+CAP, TEXT, FULL = 150, 170, 900
 
 NUM = re.compile(
     r"^(?:(section|sec\.?|clause|paragraph|para\.?|note|item|§)\s*)?"
@@ -126,7 +126,7 @@ def clauses(body):
     if label and label not in seen:
       seen.add(label)
       out.append([label, title])
-    elif out and len(out[-1][1]) < 400:
+    elif out and len(out[-1][1]) < FULL:
       out[-1][1] += " " + line
   # a bare parent title is not a clause of its own
   return [c for c in out if not (len(c[1]) < 60 and any(o[0].startswith(c[0] + ".") for o in out))]
@@ -233,13 +233,19 @@ def main():
     if not mine:
       uncited.append(p)
     total += len(live[p])
-    missing += [(p, c, t[:TEXT]) for c, t in live[p] if not any(named(c, w) for w in mine)]
+    missing += [(p, c, t[:FULL]) for c, t in live[p] if not any(named(c, w) for w in mine)]
   print("CLAUSE_RESULT=" + json.dumps({
       "register": label, "rows": len(rows) - len(excused), "clauses": total,
       "missing": len(missing), "uncited_docs": uncited}))
+  try:  # full clause texts for the batched register decisions (D10-B)
+    os.makedirs("/tmp/ple", exist_ok=True)
+    with open("/tmp/ple/uncovered.json", "w", encoding="utf-8") as f:
+      json.dump([{"document": p, "clause": c, "text": t[:FULL]} for p, c, t in missing], f)
+  except OSError:
+    pass
   print("UNCOVERED")
   for p, c, t in missing[:CAP]:
-    print(f"- {p} | {c} | {t}")
+    print(f"- {p} | {c} | {t[:TEXT]}")
   print("STATUS_STATEMENTS")
   for p, l in status[:25]:
     print(f"- {p}: {l}")

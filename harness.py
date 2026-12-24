@@ -31,6 +31,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 
 import openai
 import taskbridge
@@ -56,7 +57,10 @@ WRAP_UP = {
 }
 RESULT_CHARS = 20_000  # a longer tool result loses its middle
 # Seconds between retries once the SDK's own quick retries are exhausted.
-RETRY_WAITS = (5, 15, 30, 60, 120)
+RETRY_WAITS = (5, 15, 30, 60, 120, 300, 600, 900)
+# Prompt + completion tokens a task may spend; optional steps stop above the
+# threshold, a running non-final step wraps up, FINALIZE still runs.
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET", "100000000"))
 # How endpoints word a 400 saying the conversation no longer fits the context
 # window: Claude, OpenAI and vLLM, Gemini, xAI.
 CONTEXT_FULL = re.compile(
@@ -112,19 +116,54 @@ try:
     CLAUSE_SCAN = _clause_file.read()
 except OSError:
   CLAUSE_SCAN = ""
-# Design margin (D9-B, prompt only): the design is re-analysed on cases the
-# agent is not shown, so analysis-derived demands are designed to a fraction
-# of the limit. It never changes how the gate parses pass/fail.
+# Design margin (D9-B, code since D10-B): the design is re-analysed on cases
+# the agent is not shown, so ledger rows whose demand is a model response
+# (demand_source "analysis") must keep their ratio at or under MARGIN. The
+# gate enforces this in code after a pass; it never applies to the objective.
 MARGIN = float(os.environ.get("MARGIN", "0.85"))
-MARGIN_PROMPT = (
-    "For strength, uplift, drift and deflection checks whose demand comes"
-    f" from your own analysis, design to a demand/limit ratio of at most"
-    f" {MARGIN:g}: the design is re-analysed on cases you are not shown."
-    " Check every load case the documents define, not only the examples."
-    " This margin does not apply to limits that are not analysis results"
-    " (budgets, counts, code minimums, exact values) or where the task says"
-    " that unused margin is penalised."
+# Blind anchor check (D10-C): the worker records analysis quantities with
+# their basis in /tmp/ple/anchors.json; a fresh conversation re-derives them
+# without seeing the values, and harness code compares. ANCHORS=0 restores
+# the pre-D10-C behavior.
+ANCHORS = os.environ.get("ANCHORS", "1") == "1"
+# relative difference above this percent between the anchor and the blind
+# value is a conflict
+ANCHOR_TOLERANCE = 15.0
+# Harness-run design-space search (D10-A): the worker states the design
+# space and the evaluator; harness code runs search_runner.py over them, so
+# the objective is optimized by search, not by hand-picked values. The
+# runner script ships next to harness.py and is read once at import;
+# SEARCH=0 restores the pre-D10-A behavior exactly.
+SEARCH = os.environ.get("SEARCH", "1") == "1"
+SEARCH_KEYWORD = re.compile(
+    r"highest|lowest|maximi[sz]e|minimi[sz]e|optimi|least[- ]cost"
+    r"|net savings|economical|installed cost",
+    re.I,
 )
+try:
+  with open(
+      os.path.join(
+          os.path.dirname(os.path.abspath(__file__)), "search_runner.py"
+      ),
+      encoding="utf-8",
+  ) as _search_file:
+    SEARCH_RUNNER = _search_file.read()
+except OSError:
+  SEARCH_RUNNER = ""
+SEARCH_WORKER = (
+    " If the task or its criteria ask for the best, highest, lowest or"
+    " least-cost design, or reward a lower cost, do not pick values by"
+    " hand. Write /tmp/ple/evaluate.py with evaluate(problem, x) returning"
+    ' {"feasible": bool, "objective": float, "ratios": {limit name:'
+    " demand/limit}}, computed from the source data with every hard limit"
+    ' included, and /tmp/ple/space.json: {"problems": [{"name", "goal":'
+    ' "max" or "min", "variables": [{"name", "options": [...]} or {"name",'
+    ' "min", "max", "step"}], "current": {variable: value}}]}. One problem'
+    " per independently designed item. Use the whole range the documents"
+    " allow: every catalogue model, every option, every count. \"current\""
+    " is the delivered design. The harness will search this space."
+)
+SEARCH_REQUEST = """The harness will search this task's design space, but the two files it needs are missing. Write /tmp/ple/evaluate.py with evaluate(problem, x) returning {"feasible": bool, "objective": float, "ratios": {limit name: demand/limit}}, computed from the source data with every hard limit included, and /tmp/ple/space.json with the design space: {"problems": [{"name", "goal": "max" or "min", "variables": [{"name", "options": [...]} or {"name", "min", "max", "step"}], "current": {variable: value}}]}, one problem per independently designed item, the whole range the documents allow, and "current" set to the delivered design. Then reply with your updated summary. If this task has no design space worth searching, reply with the single line NO_OBJECTIVE."""
 
 FINALIZE = """FINAL CHECK BEFORE TIME RUNS OUT. Compare what the task requires with what you have written so far. If any required deliverable is still missing, incomplete, or not at its exact required path, write the best complete version you can of it now. If every deliverable is already complete and in place, reply with the single word DONE and nothing else; otherwise reply with a one-line list of the paths you wrote."""
 
@@ -167,7 +206,11 @@ specific enough to fix: the file, the location, the wrong value, and the correct
 WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " row for every hard limit the task files impose (any shall, must not"
     " exceed, max, min, capacity, or code check), each row with id, source"
-    " (file plus clause or page), kind (max|min|eq|check), limit, units. Then"
+    " (file plus clause or page), kind (max|min|eq|check), limit, units, and"
+    ' demand_source: "analysis" when the demand is a response computed by a'
+    " structural, hydraulic, electrical or similar model that a reviewer"
+    ' would re-run on other load cases, "given" when it is arithmetic on'
+    " given data, a budget, a count or a code minimum. Then"
     " create /tmp/ple/check_ledger.py, which recomputes each row's demand from"
     " the deliverable files themselves - parse them, never hand-type a number -"
     " and prints a JSON array of rows {id, demand, limit, ratio, pass}, exiting"
@@ -175,12 +218,23 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     " files under /tmp/ple and never inside a deliverable path. Redesign until"
     " every ratio is <= 1; never relax a limit; cite the clause you satisfy."
     " If the task has no hard numeric limits, write an empty list and a check"
-    " script that prints [] and exits 0. " + MARGIN_PROMPT)
+    " script that prints [] and exits 0. "
+    + (SEARCH_WORKER if SEARCH else "")
+    + (" If /tmp/ple/evaluate.py exists, the design-space evaluator, divide"
+       " every \"analysis\" ratio in it by"
+       f" {MARGIN:g}; the objective never gets a margin." if SEARCH else "")
+    + (" If the ledger has \"analysis\" rows, also write"
+       " /tmp/ple/anchors.json with 3 to 5 quantities that would expose a"
+       " wrong model: [{\"id\", \"name\", \"units\", \"case\", \"value\","
+       " \"basis\": [{\"factor\", \"clause\"}]}]. Give each a self-explanatory"
+       " name: the element, its location, the load case and the direction."
+       " Include the total applied"
+       " load for a case and the largest element demand. The harness will"
+       " re-derive these quantities independently." if ANCHORS else ""))
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
-GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. """ + MARGIN_PROMPT + (" Reply with the complete updated summary of all deliverables, in the same"
-    " format as your previous summary.")
+GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
 GATE_MISSING = """The hard-constraint gate could not run: /tmp/ple/check_ledger.py is missing or cannot execute. Create /tmp/ple/ledger.json (every hard limit in the task files - shall / must not exceed / max / min / capacity / code check - one row each with id, source clause, kind, limit, units) and /tmp/ple/check_ledger.py (recomputes each demand from the deliverable files, prints a JSON array of {id, demand, limit, ratio, pass}, exits 1 on any failure or uncomputable row, prints [] and exits 0 when the task has no hard numeric limits). Run it, make it pass. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
@@ -193,7 +247,17 @@ REGISTER_WORKER = """This task requires a requirements register deliverable. Reg
 
 REGISTER_FIX = """The requirements register does not yet account for every governing document. For each uncited document listed below: open it, add its requirements to the register deliverable, or write the reason it binds nothing to /tmp/ple/no_requirements.json. Replace any citation of a DO_NOT_CITE document with the governing document that carries the requirement. Then reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
-CLAUSE_REPAIR = """The requirements register is incomplete. A requirement that is met but not registered scores as failed. For every clause listed below, open the document and read the clause. If it sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format, add a row to the register in the columns the task names. Otherwise add {"document", "clause", "reason"} to the JSON list /tmp/ple/no_requirements.json. Do the same for each uncited document, including models and drawings that fix the geometry. One document per row, at most three clauses per row, the clause number exactly as the document prints it, and only numbers that the clause itself states. Never invent a clause and never pad. Keep correct existing rows. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. When a project document points to a clause of a public standard, register that standard clause too. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
+# Clause decisions (D10-B): the register repair is a decision loop, not a
+# free-form repair. READ_ONLY decider conversations classify every uncovered
+# clause; harness code validates the verdicts; one TOOLS conversation merges
+# the accepted rows and checks the rest.
+DECIDER = """You decide which clauses a requirements register must cover. You get the task, the format example from the current register, and clauses listed as "n. document | clause | text" where n is an integer. For each listed clause decide whether the clause sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format that the register must cover; "none" is a normal answer for scope, background and descriptive clauses. Reply with ONLY a JSON list, one object per listed n, either {"n": <the integer n from the list>, "verdict": "row", "requirement": "<what it demands>", "value": "<the numbers printed in the clause>", "units": "<units, or empty>", "items": "<deliverables or parts it applies to>"} or {"n": <the integer n from the list>, "verdict": "none", "reason": "<why it binds nothing>"}. "value" may contain only numbers printed in the clause itself; never invent, convert or round a number. Do not create or change any file."""
+
+CLAUSE_MERGE = """The requirements register must cover every requirement below. Keep every existing correct row; never invent a clause and never pad; one document per row, at most three clauses, the clause number exactly as the document prints it, and only numbers that the clause itself states. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
+
+ANCHOR_BLIND = """You cross-check an engineer's model by re-deriving analysis quantities independently. You get the task and a list of quantities (id, name, units, case) - never their values. For each id, derive the quantity by a SIMPLER independent method: global equilibrium, hand bounds, a direct sum of the applied loads from the source documents - not by re-running the engineer's model. Cite the document and clause for every factor and count you use. Compute with code, not by hand. Never read /tmp/ple or any output folder - those hold the engineer's files; use only the task's source documents. Do not create or change any file. Reply with ONLY a JSON list, one object per id: [{"id": <as given>, "value": <your derived number>, "units": "<units>", "method": "<the independent method, one line>", "basis": [{"factor": <number>, "clause": "<document plus clause>"}]}]."""
+
+ANCHOR_ARBITER = """You arbitrate a disagreement about analysis quantities. You get the engineer's values with their basis, and an independent re-derivation of the same quantities. For each conflicting id, decide which side used a wrong assumption, load case, factor or unit, and name it with its document and clause; if you cannot decide, reply UNRESOLVED for that id. Compute with code where needed. Never read /tmp/ple or any output folder. Do not create or change any file. Reply with a numbered list, one line per conflicting id: either "the wrong assumption is ..., per <document and clause>" or "UNRESOLVED"."""
 
 # Document sweep (D8), lead-tested: extracts limit-language lines from every
 # readable task document (text, PDF via pdftotext, docx, xlsx, dxf), ranks
@@ -522,6 +586,146 @@ def design_gap_lines(reply):
   return [] if re.match(r"(none|no gaps|n/a)\b", first) else lines
 
 
+def search_gap(result):
+  """Computes the delivered design's gap to the search's best, in percent.
+
+  Args:
+    result: One SEARCH_RESULT JSON dict from search_runner.py.
+
+  Returns:
+    A float, positive when the best is better than the delivered design,
+    or None when either objective is missing, non-numeric or zero.
+  """
+  best = result.get("objective")
+  current = result.get("current_objective")
+  if not isinstance(best, (int, float)) or not isinstance(
+      current, (int, float)
+  ):
+    return None
+  best, current = float(best), float(current)
+  if abs(best) < 1e-12:
+    return None
+  if result.get("goal") == "min":
+    return (current - best) / abs(best) * 100
+  return (best - current) / abs(best) * 100
+
+
+def printed_numbers(text):
+  """Collects the float values printed in `text`.
+
+  Thousands separators between digits are ignored, so "1,200" yields 1200;
+  "0.5" inside "0.55" does not, because tokens are split, not substring
+  matched.
+
+  Args:
+    text: Any text (may be empty or None).
+
+  Returns:
+    A set of floats.
+  """
+  clean = re.sub(r"(?<=\d),(?=\d)", "", str(text or ""))
+  out = set()
+  for token in re.findall(r"\d+(?:\.\d+)?", clean):
+    try:
+      out.add(float(token))
+    except ValueError:
+      pass
+  return out
+
+
+def anchor_key(value):
+  """Normalizes an anchor id for matching across conversations.
+
+  Args:
+    value: An anchor id as written by either conversation.
+
+  Returns:
+    A lowercase key of the id's letters, digits and dots.
+  """
+  return re.sub(r"[^a-z0-9.]", "", str(value).lower())
+
+
+# /tmp/ple holds the engineer's ledger and anchors; an output folder holds
+# delivered files. The blind re-derivation must see neither: a command or
+# path touches one when it names /tmp/ple, an output path segment, or the
+# quoted name alone; words like check_output or capture_output stay allowed.
+FORBIDDEN_PATH = re.compile(
+    r"/tmp/ple|(?<![\w.-])output/|/output(?![\w.-])|['\"]output['\"]", re.I
+)
+
+
+class BlindSession:
+  """Session wrapper that hides the engineer's files from the blind role.
+
+  Delegates everything to the wrapped session - attribute writes included,
+  so token accounting lands on the real session - except `exec` and
+  `read_file`, which refuse any command or path touching /tmp/ple or an
+  output folder by raising: `run_tool` turns the raise into an error string
+  for the model. A refused call leaks nothing, so the reply still counts;
+  the harness logs how many calls were refused.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+  """
+
+  def __init__(self, session):
+    self._session = session
+    self.refused = 0
+
+  def __getattr__(self, name):
+    return getattr(self._session, name)
+
+  def __setattr__(self, name, value):
+    if name in ("_session", "refused"):
+      super().__setattr__(name, value)
+      return
+    setattr(self._session, name, value)
+
+  def _guard(self, arg):
+    """Refuses a command or path that touches a forbidden location.
+
+    Args:
+      arg: The command string or file path about to be used.
+
+    Raises:
+      ValueError: The argument names /tmp/ple or an output folder.
+    """
+    if FORBIDDEN_PATH.search(str(arg)):
+      self.refused += 1
+      raise ValueError(f"forbidden path: {arg}")
+
+  async def exec(self, command, timeout_sec=None):
+    """Runs a command unless it touches a forbidden location.
+
+    Args:
+      command: The command to run in the task container.
+      timeout_sec: Optional timeout in seconds, passed through.
+
+    Returns:
+      The wrapped session's command result dictionary.
+
+    Raises:
+      ValueError: The command names /tmp/ple or an output folder.
+    """
+    self._guard(command)
+    return await self._session.exec(command, timeout_sec=timeout_sec)
+
+  async def read_file(self, path):
+    """Reads a file unless it lies in a forbidden location.
+
+    Args:
+      path: The file path to read.
+
+    Returns:
+      The wrapped session's file bytes.
+
+    Raises:
+      ValueError: The path is in /tmp/ple or an output folder.
+    """
+    self._guard(path)
+    return await self._session.read_file(path)
+
+
 def tool(name, description, **params):
   """Builds an OpenAI function-tool definition dictionary.
 
@@ -748,12 +952,14 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, final=False):
+async def agent(session, messages, tools, until, final=False, budget_share=0.7):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
   remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
+  `session.final_message` with each non-empty response. The step also wraps
+  up once `session.token_used` reaches `budget_share` of `TOKEN_BUDGET`,
+  whether or not the step is final, so a runaway worker is stopped too.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -762,6 +968,7 @@ async def agent(session, messages, tools, until, final=False):
     until: Remaining task time threshold (in seconds) at which this step wraps
       up.
     final: Whether to record responses in `session.final_message`.
+    budget_share: Fraction of `TOKEN_BUDGET` at which this step wraps up.
 
   Returns:
     The final text response produced by this agent step.
@@ -770,7 +977,16 @@ async def agent(session, messages, tools, until, final=False):
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
   while True:
     left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < until
+    used = getattr(session, "token_used", 0)
+    over_budget = TOKEN_BUDGET > 0 and used >= budget_share * TOKEN_BUDGET
+    if over_budget and not getattr(session, "budget_logged", False):
+      session.budget_logged = True
+      await session.log(
+          f"budget: tokens={used} share={used / TOKEN_BUDGET:.2f}"
+      )
+    # a non-final step over the token budget wraps up like a step out of
+    # time; FINALIZE still runs
+    wrap_up = (left is not None and left < until) or over_budget
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     # A call still running when the wrap-up starts is stopped. The wrap-up call
@@ -814,6 +1030,12 @@ async def agent(session, messages, tools, until, final=False):
           reply.usage.prompt_tokens,
           reply.usage.completion_tokens,
           getattr(details, "cached_tokens", 0) or 0,
+      )
+      # prompt + completion, counted per session for the token budget
+      session.token_used = (
+          getattr(session, "token_used", 0)
+          + reply.usage.prompt_tokens
+          + reply.usage.completion_tokens
       )
     message, cut = (
         reply.choices[0].message,
@@ -895,6 +1117,10 @@ async def _solve(session):
     left = session.time_left()
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
+  def budget_ok():
+    """Whether optional steps may still start under the token budget."""
+    return getattr(session, "token_used", 0) < 0.7 * TOKEN_BUDGET
+
   task = session.instruction
   expected = expected_deliverables(task) if REGISTER else []
   register_asked = REGISTER and bool(REGISTER_ASKED.search(task))
@@ -973,6 +1199,253 @@ async def _solve(session):
   gate_detail = "(not run)"
   register_rounds = 0
   clause_rounds = 0
+  search_rounds = 0
+  search_messages = 0
+  search_requested = False
+
+  async def sweep_search():
+    """Runs one search sweep: `list`, then every problem (max 6).
+
+    Returns:
+      A list of entries, one per problem: {"name", "result"} with the
+      SEARCH_RESULT JSON dict, or {"name", "error"} when the runner listed
+      nothing usable or the run failed.
+    """
+    names = []
+    out = ""
+    try:
+      listing = await session.exec(
+          f"timeout 295 python3 {LEDGER_DIR}/search_runner.py list",
+          timeout_sec=300,
+      )
+      out = str(listing.get("output", ""))
+      mark = out.rfind("SEARCH_PROBLEMS=")
+      if mark != -1:
+        parsed = json.loads(
+            out[mark + len("SEARCH_PROBLEMS=") :].splitlines()[0]
+        )
+        if isinstance(parsed, list):
+          names = [str(name) for name in parsed][:6]
+    except Exception as exc:  # pylint: disable=broad-except
+      return [{"name": "?", "error": f"{type(exc).__name__}: {exc}"[:200]}]
+    if not names:
+      mark = out.rfind("SEARCH_ERROR=")
+      error = (
+          out[mark:].splitlines()[0][:200]
+          if mark != -1
+          else "the runner listed no problems"
+      )
+      return [{"name": "?", "error": error}]
+    entries = []
+    for name in names:
+      try:
+        result = await session.exec(
+            f"timeout 295 python3 {LEDGER_DIR}/search_runner.py run"
+            f" {shlex.quote(name)} 260",
+            timeout_sec=300,
+        )
+        out = str(result.get("output", ""))
+        mark = out.rfind("SEARCH_RESULT=")
+        if mark != -1:
+          try:
+            entries.append({
+                "name": name,
+                "result": json.loads(
+                    out[mark + len("SEARCH_RESULT=") :].splitlines()[0]
+                ),
+            })
+            continue
+          except ValueError:
+            pass
+        mark = out.rfind("SEARCH_ERROR=")
+        entries.append({
+            "name": name,
+            "error": (
+                out[mark:].splitlines()[0][:200]
+                if mark != -1
+                else out[-200:]
+            ),
+        })
+      except Exception as exc:  # pylint: disable=broad-except
+        entries.append(
+            {"name": name, "error": f"{type(exc).__name__}: {exc}"[:200]}
+        )
+    return entries
+
+  async def log_search(entry):
+    """Logs one problem's search outcome in the fixed format."""
+    result = entry.get("result")
+
+    def value(v):
+      return f"{v:g}" if isinstance(v, (int, float)) else "-"
+
+    if result is None:
+      await session.log(
+          f"search: round={search_rounds} problem={entry['name']} mode=-"
+          f" evals=- feasible=- current=- best=- gap=-"
+          f" ({str(entry.get('error', ''))[:120]})"
+      )
+      return
+    gap = search_gap(result)
+    await session.log(
+        f"search: round={search_rounds} problem={entry['name']}"
+        f" mode={result.get('mode', '-')}"
+        f" evals={result.get('evaluations', '-')}"
+        f" feasible={bool(result.get('feasible'))}"
+        f" current={value(result.get('current_objective'))}"
+        f" best={value(result.get('objective'))}"
+        f" gap={'-' if gap is None else f'{gap:.1f}%'}"
+    )
+
+  def search_message(entries):
+    """Builds the ONE per-sweep fix message covering every problem.
+
+    Args:
+      entries: The list returned by `sweep_search`.
+
+    Returns:
+      The message text, or None when no problem needs a message.
+    """
+    parts = []
+    for entry in entries:
+      name = entry["name"]
+      result = entry.get("result")
+      if result is None:
+        parts.append(
+            f"## Problem {name}\nThe search failed: {entry['error']}\n"
+            "Fix /tmp/ple/evaluate.py and /tmp/ple/space.json."
+        )
+        continue
+      gap = search_gap(result)
+      if not result.get("feasible"):
+        rejected = result.get("rejected_by") or {}
+        counts = (
+            ", ".join(f"{k}: {v}" for k, v in rejected.items())
+            or "none recorded"
+        )
+        parts.append(
+            f"## Problem {name}\nNo feasible point found. Limits most often"
+            f" rejected: {counts}. Check whether a limit, a unit or a range"
+            " in /tmp/ple/space.json is wrong, or widen the space."
+        )
+      elif (
+          result.get("current_feasible") is not True
+          or not isinstance(result.get("current_objective"), (int, float))
+      ):
+        if result.get("feasible") and isinstance(
+            result.get("objective"), (int, float)
+        ):
+          broken = ", ".join(
+              str(limit) for limit in (result.get("current_failing") or [])
+          )
+          parts.append(
+              f"## Problem {name}\nThe evaluator marks the delivered design"
+              " infeasible"
+              + (f": it breaks {broken}" if broken else "")
+              + ", while a feasible better design exists: x ="
+              f" {json.dumps(result.get('x'))} with objective"
+              f" {result['objective']:g}. Either rebuild the deliverables on"
+              " the best design, or fix the evaluator if it is wrong about"
+              ' the delivered design, and update "current" in'
+              " /tmp/ple/space.json."
+          )
+        else:
+          parts.append(
+              f"## Problem {name}\nThe evaluator and the deliverables"
+              " disagree: for the delivered design the evaluator gives"
+              f" {result.get('current_objective')!r}. Find which one is"
+              " wrong and make them agree."
+          )
+      elif gap is not None and gap > 0.5:
+        parts.append(
+            f"## Problem {name}\nA better design exists: the delivered design"
+            f" scores {result['current_objective']:g}, the search found"
+            f" {result['objective']:g} (gap {gap:.1f}%). Best values:"
+            f" {json.dumps(result.get('x'))}. Confirm it with the full"
+            " calculation, rebuild ALL deliverables on it, and update"
+            ' "current" in /tmp/ple/space.json.'
+        )
+    if not parts:
+      return None
+    return (
+        "The design-space search found gaps the deliverables must close:\n\n"
+        + "\n\n".join(parts)
+    )
+
+  async def run_search() -> None:
+    """Searches the worker's stated design space; routes gaps into fixes.
+
+    The worker writes /tmp/ple/evaluate.py and /tmp/ple/space.json; harness
+    code runs search_runner.py over them, so the objective is optimized by
+    search, not by hand-picked values. At most 3 sweeps, one initial file
+    request and 2 fix messages to `work`. Every sweep and message is
+    time-guarded so finalising is never blocked; a remaining gap is visible
+    in the last sweep's log lines. Any exception is logged, never raised,
+    and a search reply never replaces `summary` under 200 characters.
+
+    Args:
+      None. Mutates `summary`, `search_rounds`, `search_messages`,
+      `search_requested`.
+    """
+    nonlocal summary, search_rounds, search_messages, search_requested
+    if not SEARCH or not SEARCH_RUNNER:
+      return
+    try:
+      try:
+        await session.read_file(f"{LEDGER_DIR}/space.json")
+      except Exception:  # pylint: disable=broad-except
+        if not SEARCH_KEYWORD.search(task):
+          return
+        if search_requested or not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_requested = True
+        work.append({"role": "user", "content": SEARCH_REQUEST})
+        reply = await agent(
+            session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+        )
+        if reply and len(reply) > 200:
+          summary = reply
+        if "NO_OBJECTIVE" in (reply or ""):
+          return
+        try:
+          await session.read_file(f"{LEDGER_DIR}/space.json")
+        except Exception:  # pylint: disable=broad-except
+          return
+      await session.write_file(
+          f"{LEDGER_DIR}/search_runner.py", SEARCH_RUNNER
+      )
+      while search_rounds < 3:
+        if not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_rounds += 1
+        entries = await sweep_search()
+        for entry in entries:
+          await log_search(entry)
+        done = all(
+            (result := entry.get("result")) is not None
+            and result.get("feasible")
+            and (gap := search_gap(result)) is not None
+            and gap <= 0.5
+            for entry in entries
+        )
+        if done or search_messages >= 2:
+          return
+        message = search_message(entries)
+        if message is None or not time_for(until(CHECK_SHARE / 2)):
+          return
+        search_messages += 1
+        work.append({"role": "user", "content": message})
+        reply = await agent(
+            session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+        )
+        # Final-message protection: graders read final_message.md, so a
+        # short or empty fix reply must never overwrite a real summary
+        if reply and len(reply) > 200:
+          summary = reply
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"search: failed: {type(exc).__name__}")
+  margin_used = False
+  current_register = ""
 
   async def run_gate() -> None:
     """Runs the ledger check; on a failure routes one gate redesign round.
@@ -1001,6 +1474,7 @@ async def _solve(session):
       out = f"check_ledger.py timed out\n{out}"
     gate_detail = out[-2000:]
     rows = fail = missing = "?"
+    parsed_rows = []
     pos = out.rfind("[")
     while pos != -1:
       try:
@@ -1008,6 +1482,7 @@ async def _solve(session):
       except ValueError:
         parsed = None
       if isinstance(parsed, list) and parsed:
+        parsed_rows = parsed
         rows = len(parsed)
         fail = sum(
             1 for row in parsed
@@ -1042,7 +1517,10 @@ async def _solve(session):
       await session.log(
           f"package: expected={len(expected)} missing={len(pkg_missing)}"
       )
-    if code == 0 or not time_for(until(CHECK_SHARE / 2)):
+    if code == 0:
+      await run_margin_round(parsed_rows)
+      return
+    if not time_for(until(CHECK_SHARE / 2)):
       return
     if code == 2 or "can't open file" in out or "No such file" in out:
       message = GATE_MISSING
@@ -1051,6 +1529,75 @@ async def _solve(session):
     work.append({"role": "user", "content": message})
     # Final-message protection: graders read final_message.md, so a short or
     # empty gate-round reply must never overwrite a real summary
+    reply = (
+        await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
+    )
+    if reply and len(reply) > 200:
+      summary = reply
+
+  async def run_margin_round(parsed_rows):
+    """After a passing gate, one redesign round for analysis rows over MARGIN.
+
+    An "analysis" row whose ratio is in (MARGIN, 1] passed the hard gate but
+    uses less margin than the re-analysis on unshown cases allows; the row
+    is a response of the worker's own model, so the gate holds this check in
+    harness code. The check script's output rows carry no demand_source, so
+    the ledger is read and joined on id (string, stripped). Runs once per
+    run, never for "given" rows, and the objective never gets a margin.
+
+    Args:
+      parsed_rows: The ledger check's JSON rows from this pass.
+
+    Returns:
+      None. Mutates `summary`, `margin_used` (nonlocal).
+    """
+    nonlocal summary, margin_used
+    sources = {}
+    try:
+      ledger = json.loads(
+          (await session.read_file(f"{LEDGER_DIR}/ledger.json")).decode(
+              "utf-8", "replace"
+          )
+      )
+      if isinstance(ledger, list):
+        for row in ledger:
+          if isinstance(row, dict) and row.get("id") is not None:
+            sources[str(row["id"]).strip()] = row.get("demand_source")
+    except Exception:  # pylint: disable=broad-except
+      sources = {}
+    over = [
+        row for row in parsed_rows
+        if isinstance(row, dict)
+        and sources.get(str(row.get("id", "")).strip()) == "analysis"
+        and isinstance(row.get("ratio"), (int, float))
+        and MARGIN < row["ratio"] <= 1
+    ]
+    await session.log(f"gate: margin_rows={len(over)}")
+    if (
+        not over or margin_used or not time_for(until(CHECK_SHARE / 2))
+        or not budget_ok()
+    ):
+      return
+    margin_used = True
+    named = "\n".join(
+        f"- {row.get('id', '?')}: ratio {row['ratio']:g}" for row in over
+    )
+    work.append({
+        "role": "user",
+        "content": (
+            "The hard-constraint gate PASSED, but these analysis rows use"
+            " less than the required design margin (the design is"
+            " re-analysed on cases you are not shown):\n" + named
+            + f"\nRedesign so every listed demand/limit ratio is at most"
+              f" {MARGIN:g}; do not relax a limit; cite the clause each"
+              " redesign satisfies. Update /tmp/ple/ledger.json (keep the"
+              " demand_source column) and /tmp/ple/check_ledger.py if the"
+              " design changed, re-run the check script. The objective"
+              " never gets a margin. Reply with the complete updated"
+              " summary of all deliverables, in the same format as your"
+              " previous summary."
+        ),
+    })
     reply = (
         await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
     )
@@ -1090,12 +1637,16 @@ async def _solve(session):
         (uncovered if section == "uncovered" else status).append(stripped[2:])
     return {"result": result, "uncovered": uncovered, "status": status}
 
-  async def log_clauses(round_number, scan):
+  async def log_clauses(round_number, scan, decided=0, none_count=0,
+                        needs_check=0):
     """Logs one clause scan in the fixed format.
 
     Args:
-      round_number: 1-based scan number (1 = before any repair round).
+      round_number: 1-based scan number (1 = before the decision loop).
       scan: The dict returned by `scan_clauses`.
+      decided: Clauses decided into accepted register rows.
+      none_count: Clauses decided to bind nothing.
+      needs_check: Clauses left for the merge conversation.
     """
     result = scan["result"]
     await session.log(
@@ -1103,27 +1654,197 @@ async def _solve(session):
         f" clauses={result.get('clauses', '?')}"
         f" missing={result.get('missing', '?')}"
         f" docs_uncited={len(result.get('uncited_docs') or [])}"
+        f" decided={decided} none={none_count}"
+        f" needs_check={needs_check}"
     )
 
-  async def run_clause_gate() -> None:
-    """Checks the register names every clause; runs up to 2 repair rounds.
+  async def register_example(path):
+    """First rows of the current register, as the decider's format example."""
+    if not path:
+      return "(no register deliverable found)"
+    try:
+      data = (await session.read_file(path)).decode("utf-8", "replace")
+    except Exception:  # pylint: disable=broad-except
+      return f"(open {path} with your tools to see the columns)"
+    lines = [line for line in data.splitlines() if line.strip()][:5]
+    if not lines or any("\x00" in line for line in lines):
+      return f"(open {path} with your tools to see the columns)"
+    return "\n".join(lines)
 
-    Deterministic: the scan script lists the numbered clauses of every live
-    task document and matches them against the register's rows; a parent
-    clause counts as covered when the register names the clause itself or
-    any of its sub-clauses. Repairs run in a FRESH conversation - appending
-    to `work` would carry the long worker context into every later call -
-    and the repair reply never replaces `summary`. A second round runs only
-    when the first left more than 20% of the clauses missing and reduced
-    the count. The DESIGN_GAPS list of the first repair that reports gaps
-    is sent ONCE to the worker conversation with the usual summary
-    protection. Any exception is logged, never raised: the gate must not
-    crash the run.
+  def clause_batch_message(numbered, example):
+    """Builds one decider message: task, format example, numbered clauses.
+
+    Args:
+      numbered: (number, row) pairs; the numbers are the clause's batch
+        numbers, kept on the re-ask so an answer cannot land on the wrong
+        document.
+      example: The register's first rows, as the format example.
+
+    Returns:
+      The decider's user message text.
+    """
+    lines = "\n".join(
+        f"- {number}. {row.get('document', '?')} |"
+        f" {row.get('clause', '?')} | {row.get('text', '')}"
+        for number, row in numbered
+    )
+    return (
+        f"## Task\n{task}\n\n## Format example (first rows of the current"
+        f" register)\n{example}\n\n## Clauses to decide\n{lines}"
+    )
+
+  def parse_decisions(reply):
+    """Parses the decider's JSON list reply; unparseable means empty."""
+    text = reply or ""
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end <= start:
+      return []
+    try:
+      parsed = json.loads(text[start : end + 1])
+    except ValueError:
+      return []
+    return parsed if isinstance(parsed, list) else []
+
+  async def decide_clauses(rows):
+    """Runs the batched decision loop once over the uncovered clauses.
+
+    Batches of 20 (max 8), each a fresh READ_ONLY conversation; a batch
+    with unanswered clause numbers is asked once more for those only,
+    keeping the original batch numbers, and only those numbers are
+    accepted from the second reply.
+    Verdicts are validated in harness code: a "row" whose value prints a
+    number the clause does not print goes to needs_check, never to the
+    register. Accepted rows land in /tmp/ple/register_rows.json and "none"
+    verdicts merge into /tmp/ple/no_requirements.json (existing entries
+    kept). Time and budget guard every conversation; a broken conversation
+    leaves its clauses in needs_check.
+
+    Args:
+      rows: The uncovered.json rows [{"document", "clause", "text"}].
+
+    Returns:
+      (accepted, none_rows, needs_check) - lists of dicts.
+    """
+    accepted, none_rows, needs_check = [], [], []
+    batches = [rows[i : i + 20] for i in range(0, len(rows), 20)][:8]
+    example = await register_example(current_register)
+    for batch in batches:
+      if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
+        break
+      reply = await agent(
+          session,
+          conversation(
+              DECIDER, session,
+              clause_batch_message(list(enumerate(batch, 1)), example)
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      numbered = list(enumerate(batch, 1))
+      by_n = {}
+      for decision in parse_decisions(reply):
+        if isinstance(decision, dict) and "n" in decision:
+          try:
+            number = int(str(decision["n"]).strip())
+          except ValueError:
+            continue
+          by_n.setdefault(number, decision)
+      missing = [(n, row) for n, row in numbered if n not in by_n]
+      if missing and time_for(until(CHECK_SHARE / 2)) and budget_ok():
+        again = await agent(
+            session,
+            conversation(
+                DECIDER, session, clause_batch_message(missing, example)
+            ),
+            READ_ONLY,
+            until(CHECK_SHARE / 2),
+        )
+        allowed = {n for n, _ in missing}
+        for decision in parse_decisions(again):
+          if isinstance(decision, dict) and "n" in decision:
+            try:
+              number = int(str(decision["n"]).strip())
+            except ValueError:
+              continue
+            if number in allowed:
+              by_n.setdefault(number, decision)
+      for number, row in numbered:
+        decision = by_n.get(number)
+        if decision is None:
+          needs_check.append(row)
+          continue
+        if decision.get("verdict") != "row":
+          none_rows.append({
+              "document": row.get("document", ""),
+              "clause": row.get("clause", ""),
+              "reason": str(decision.get("reason", "")),
+          })
+          continue
+        value = decision.get("value")
+        if value and not (
+            printed_numbers(value) <= printed_numbers(row.get("text"))
+        ):
+          needs_check.append(row)  # a number the clause does not print
+          continue
+        accepted.append({
+            "document": row.get("document", ""),
+            "clause": row.get("clause", ""),
+            "requirement": str(decision.get("requirement", "")),
+            "value": "" if value is None else str(value),
+            "units": str(decision.get("units", "") or ""),
+            "items": str(decision.get("items", "") or ""),
+        })
+    if accepted:
+      await session.write_file(
+          f"{LEDGER_DIR}/register_rows.json", json.dumps(accepted)
+      )
+    if none_rows:
+      try:
+        existing = json.loads(
+            (
+                await session.read_file(
+                    f"{LEDGER_DIR}/no_requirements.json"
+                )
+            ).decode("utf-8", "replace")
+        )
+        if not isinstance(existing, list):
+          existing = []
+      except Exception:  # pylint: disable=broad-except
+        existing = []
+      known = {
+          json.dumps(entry, sort_keys=True)
+          for entry in existing
+          if isinstance(entry, dict)
+      }
+      for entry in none_rows:
+        marker = json.dumps(entry, sort_keys=True)
+        if marker not in known:
+          existing.append(entry)
+          known.add(marker)
+      await session.write_file(
+          f"{LEDGER_DIR}/no_requirements.json", json.dumps(existing)
+      )
+    return accepted, none_rows, needs_check
+
+  async def run_clause_gate() -> None:
+    """Checks the register names every clause; runs ONE decision loop.
+
+    Deterministic scan: the script lists the numbered clauses of every live
+    task document, matches them against the register's rows, and writes
+    /tmp/ple/uncovered.json. The decision loop classifies each uncovered
+    clause in fresh READ_ONLY conversations (harness-validated), writes the
+    accepted rows and the "none" verdicts, and then ONE fresh TOOLS
+    conversation merges the rows into the register, opens the documents for
+    needs_check clauses and uncited documents, and ends with the
+    DESIGN_GAPS line; that list is sent ONCE to the worker conversation
+    with the usual summary protection. The merge reply never replaces
+    `summary`. No second decision round. Any exception is logged, never
+    raised: the gate must not crash the run.
 
     Args:
       None. Mutates `summary`, `clause_rounds` (nonlocal).
     """
-    nonlocal summary, clause_rounds
+    nonlocal summary, clause_rounds, current_register
     if not register_asked or not CLAUSES or not CLAUSE_SCAN:
       return
     gaps_sent = False
@@ -1133,60 +1854,100 @@ async def _solve(session):
         return
       await log_clauses(1, scan)
       result = scan["result"]
-      initial_missing = prev_missing = int(result.get("missing") or 0)
-      total = int(result.get("clauses") or 0)
-      while prev_missing > 0 or result.get("uncited_docs"):
-        if clause_rounds >= 2 or not time_for(until(CHECK_SHARE / 2)):
-          return
-        if clause_rounds >= 1 and not (
-            prev_missing > 0.2 * total and prev_missing < initial_missing
-        ):
-          return
-        clause_rounds += 1
-        message = (
-            f"{CLAUSE_REPAIR}\n\n## Task\n{task}\n\n## Requirements register"
-            f"\n{result.get('register') or '(no register deliverable found)'}"
-            "\n\n## Uncovered clauses\n"
-            + "\n".join(f"- {line}" for line in scan["uncovered"][:150])
-            + "\n\n## Uncited documents\n"
-            + "\n".join(f"- {doc}" for doc in result.get("uncited_docs", []))
-            + "\n\n## Status statements\n"
-            + "\n".join(f"- {line}" for line in scan["status"])
+      current_register = result.get("register") or ""
+      missing = int(result.get("missing") or 0)
+      uncited = [str(doc) for doc in result.get("uncited_docs") or []]
+      if missing == 0 and not uncited:
+        return
+      if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
+        return
+      try:
+        uncovered = json.loads(
+            (
+                await session.read_file(f"{LEDGER_DIR}/uncovered.json")
+            ).decode("utf-8", "replace")
         )
-        reply = await agent(
-            session,
-            conversation(WORKER, session, message),
-            TOOLS,
-            until(CHECK_SHARE / 2),
-        )
-        scan = await scan_clauses()
-        if scan is None:
-          return
-        await log_clauses(clause_rounds + 1, scan)
-        result = scan["result"]
-        prev_missing = int(result.get("missing") or 0)
-        gaps = design_gap_lines(reply)
-        if gaps and not gaps_sent:
-          gaps_sent = True
-          await session.log(f"clauses: design_gaps={len(gaps)}")
-          work.append({
-              "role": "user",
-              "content": (
-                  "A fresh review of the requirements register found"
-                  " requirements the current design does not meet:\n"
-                  + "\n".join(f"- {gap}" for gap in gaps)
-                  + "\n\nFix them, then reply with the complete updated"
-                  " summary of all deliverables, in the same format as your"
-                  " previous summary."
-              ),
+        if not isinstance(uncovered, list):
+          uncovered = []
+      except Exception:  # pylint: disable=broad-except
+        uncovered = []
+      if not uncovered:
+        uncovered = []
+        for line in scan["uncovered"][:150]:
+          parts = line.split(" | ", 2)
+          uncovered.append({
+              "document": parts[0] if parts else "?",
+              "clause": parts[1] if len(parts) > 1 else "",
+              "text": parts[2] if len(parts) > 2 else line,
           })
-          fix_reply = await agent(
-              session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+      accepted, none_rows, needs_check = await decide_clauses(uncovered)
+      clause_rounds = 1
+      if accepted or needs_check or uncited:
+        if time_for(until(CHECK_SHARE / 2)) and budget_ok():
+          sections = []
+          if accepted:
+            sections.append(
+                "## Accepted rows to merge\nMerge the rows from"
+                f" {LEDGER_DIR}/register_rows.json into the register"
+                " deliverable by script: map them to the register's columns,"
+                " keep every existing correct row, add no duplicates, and"
+                " write document and clause exactly as given."
+            )
+          if needs_check:
+            sections.append(
+                "## Clauses to open and decide in the documents\n"
+                + "\n".join(
+                    f"- {row.get('document', '?')} |"
+                    f" {row.get('clause', '?')} | {row.get('text', '')[:300]}"
+                    for row in needs_check
+                )
+            )
+          if uncited:
+            sections.append(
+                "## Uncited documents\n"
+                + "\n".join(f"- {doc}" for doc in uncited)
+            )
+          if scan["status"]:
+            sections.append(
+                "## Status statements\n"
+                + "\n".join(f"- {line}" for line in scan["status"])
+            )
+          merge_reply = await agent(
+              session,
+              conversation(
+                  WORKER, session, f"{CLAUSE_MERGE}\n\n## Task\n{task}\n\n"
+                  + "\n\n".join(sections)
+              ),
+              TOOLS,
+              until(CHECK_SHARE / 2),
           )
-          # Final-message protection: graders read final_message.md, so a
-          # short or empty fix reply must never overwrite a real summary
-          if fix_reply and len(fix_reply) > 200:
-            summary = fix_reply
+          gaps = design_gap_lines(merge_reply)
+          if gaps and not gaps_sent:
+            gaps_sent = True
+            await session.log(f"clauses: design_gaps={len(gaps)}")
+            work.append({
+                "role": "user",
+                "content": (
+                    "A fresh review of the requirements register found"
+                    " requirements the current design does not meet:\n"
+                    + "\n".join(f"- {gap}" for gap in gaps)
+                    + "\n\nFix them, then reply with the complete updated"
+                    " summary of all deliverables, in the same format as"
+                    " your previous summary."
+                ),
+            })
+            fix_reply = await agent(
+                session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+            )
+            # Final-message protection: graders read final_message.md, so a
+            # short or empty fix reply must never overwrite a real summary
+            if fix_reply and len(fix_reply) > 200:
+              summary = fix_reply
+      scan = await scan_clauses()
+      if scan is not None:
+        await log_clauses(
+            2, scan, len(accepted), len(none_rows), len(needs_check)
+        )
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"clauses: gate failed: {type(exc).__name__}")
 
@@ -1243,7 +2004,9 @@ async def _solve(session):
     )
     if not uncited and not dead_cited:
       return
-    if register_rounds >= 1 or not time_for(until(CHECK_SHARE / 2)):
+    if register_rounds >= 1 or not time_for(
+        until(CHECK_SHARE / 2)
+    ) or not budget_ok():
       return
     register_rounds += 1
     hits_by_doc = {doc["path"]: doc["hits"] for doc in governing}
@@ -1275,11 +2038,168 @@ async def _solve(session):
     if reply and len(reply) > 200:
       summary = reply
 
+  await run_search()
+
+  async def run_anchors() -> bool:
+    """Cross-checks the worker's analysis quantities blind.
+
+    Reads /tmp/ple/anchors.json (the worker writes it when the ledger has
+    "analysis" rows). A fresh READ_ONLY conversation re-derives each
+    quantity from the task's source documents without ever seeing the
+    value or basis, through a `BlindSession` that refuses /tmp/ple and any
+    output folder; a refused call leaks nothing, so the reply still counts
+    and the number of refusals is logged. A relative difference above
+    ANCHOR_TOLERANCE percent (of the larger magnitude) is a conflict. All
+    conflicts go to ONE arbiter conversation, whose verdict is sent ONCE to
+    the worker: fix per the named wrong assumption, and design for the
+    higher demand where the arbiter leaves the conflict UNRESOLVED. One
+    round, never raises: a failure costs the log line only.
+
+    Args:
+      None. Mutates `summary` (nonlocal).
+
+    Returns:
+      Whether a finding was sent to the worker conversation (the caller
+      re-runs the gate after it).
+    """
+    nonlocal summary
+    if not ANCHORS or not LEDGER:
+      return False
+    try:
+      try:
+        raw = (await session.read_file("/tmp/ple/anchors.json")).decode(
+            "utf-8", "replace"
+        )
+      except Exception:  # pylint: disable=broad-except
+        return False
+      try:
+        anchors = json.loads(raw)
+      except ValueError:
+        return False
+      if not isinstance(anchors, list):
+        return False
+      ask = [
+          {
+              "id": anchor.get("id"),
+              "name": anchor.get("name"),
+              "units": anchor.get("units"),
+              "case": anchor.get("case"),
+          }
+          for anchor in anchors
+          if isinstance(anchor, dict) and anchor.get("id") is not None
+      ]
+      if not ask or not time_for(until(CHECK_SHARE / 2)):
+        return False
+      wrapper = BlindSession(session)
+      reply = await agent(
+          wrapper,
+          conversation(
+              ANCHOR_BLIND,
+              wrapper,
+              "## Task\n"
+              f"{task}\n\n## Quantities to derive\n{json.dumps(ask)}",
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      if wrapper.refused:
+        await session.log(f"anchors: refused={wrapper.refused}")
+      pos = reply.find("[")
+      derived = None
+      if pos != -1:
+        try:
+          derived = json.loads(reply[pos : reply.rfind("]", pos) + 1])
+        except ValueError:
+          derived = None
+      if not isinstance(derived, list):
+        await session.log("anchors: derivations unparsable")
+        return False
+      by_id = {}
+      for item in derived:
+        if isinstance(item, dict) and item.get("id") is not None:
+          by_id[anchor_key(item["id"])] = item
+      conflicts = []
+      for anchor in anchors:
+        if not isinstance(anchor, dict) or anchor.get("id") is None:
+          continue
+        item = by_id.get(anchor_key(anchor["id"]))
+        if not item:
+          continue
+        try:
+          anchor_value = float(anchor["value"])
+          blind_value = float(item["value"])
+        except (KeyError, TypeError, ValueError):
+          continue
+        diff = abs(anchor_value - blind_value) / max(
+            abs(anchor_value), abs(blind_value), 1e-12
+        ) * 100
+        if diff > ANCHOR_TOLERANCE:
+          conflicts.append(anchor)
+      await session.log(f"anchors: n={len(anchors)} conflicts={len(conflicts)}")
+      if not conflicts or not time_for(until(CHECK_SHARE / 2)):
+        return False
+      verdict = await agent(
+          session,
+          conversation(
+              ANCHOR_ARBITER,
+              session,
+              "## Engineer's values\n"
+              f"{json.dumps(conflicts)}\n\n## Independent derivations\n"
+              + json.dumps(
+                  [
+                      item
+                      for item in derived
+                      if isinstance(item, dict)
+                      and any(
+                          anchor_key(item.get("id"))
+                          == anchor_key(anchor.get("id"))
+                          for anchor in conflicts
+                      )
+                  ]
+              ),
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      verdict = (verdict or "").strip()
+      if not verdict:
+        return False
+      await session.log(f"anchors: arbiter: {verdict[:300]}")
+      work.append({
+          "role": "user",
+          "content": (
+              "A blind re-derivation of your analysis quantities disagreed"
+              " with /tmp/ple/anchors.json; an arbiter compared both"
+              " derivations:\n"
+              + verdict[:2000]
+              + "\n\nFix the wrong assumption it names, with its citation;"
+              " for every conflict left UNRESOLVED, redesign the affected"
+              " checks for the higher of the two demands. Update"
+              " /tmp/ple/ledger.json and /tmp/ple/anchors.json if the design"
+              " changed, re-run the check script, then reply with the"
+              " complete updated summary of all deliverables, in the same"
+              " format as your previous summary."
+          ),
+      })
+      fix_reply = (
+          await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
+      )
+      # Final-message protection: graders read final_message.md, so a short
+      # or empty anchor-round reply must never overwrite a real summary
+      if fix_reply and len(fix_reply) > 200:
+        summary = fix_reply
+      return True
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"anchors: failed: {type(exc).__name__}")
+      return False
+
   await run_gate()
+  if await run_anchors():
+    await run_gate()
   await run_clause_gate()
   await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
-    if not time_for(until(CHECK_SHARE / 2)):
+    if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
       break
     if LEDGER:
       try:
@@ -1327,7 +2247,9 @@ async def _solve(session):
     await run_register_gate()
   if total is not None and time_for(WRAP_UP_SEC):
     work.append({"role": "user", "content": FINALIZE})
-    finalize = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
+    finalize = await agent(
+        session, work, TOOLS, WRAP_UP_SEC, final=True, budget_share=0.9
+    )
     await session.log(f"finalize: {finalize[:500]}")
     summary = finalize or summary
   return summary or session.final_message
