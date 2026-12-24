@@ -280,7 +280,7 @@ DECIDER = """You decide which clauses a requirements register must cover. You ge
 
 CLAUSE_MERGE = """The requirements register must cover every requirement below. Keep every existing correct row; never invent a clause and never pad; one document per row, at most three clauses, the clause number exactly as the document prints it, and only numbers that the clause itself states. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
 
-ANCHOR_BLIND = """You cross-check an engineer's model by re-deriving analysis quantities independently. You get the task and a list of quantities (id, name, units, case) - never their values. For each id, derive the quantity by a SIMPLER independent method: global equilibrium, hand bounds, a direct sum of the applied loads from the source documents - not by re-running the engineer's model. Cite the document and clause for every factor and count you use. Compute with code, not by hand. Never read /tmp/ple or any output folder - those hold the engineer's files; use only the task's source documents. Do not create or change any file. Reply with ONLY a JSON list, one object per id: [{"id": <as given>, "value": <your derived number>, "units": "<units>", "method": "<the independent method, one line>", "basis": [{"factor": <number>, "clause": "<document plus clause>"}]}]."""
+ANCHOR_BLIND = """You cross-check an engineer's model by re-deriving analysis quantities independently. You get the task and a list of quantities (id, name, units, case) - never their values. For each id, derive the quantity by a SIMPLER independent method: global equilibrium, hand bounds, a direct sum of the applied loads from the source documents - not by re-running the engineer's model. An entry with a "design" (variable values) asks for the objective the task says to minimize or maximize, computed from the source data for exactly that design: reply its total as the entry's value, AND one extra entry per main component of it (each cost or demand term added into it), with id "<the entry's id> | <component name>" and its own number. Cite the document and clause for every factor and count you use. Compute with code, not by hand. Never read /tmp/ple or any output folder - those hold the engineer's files; use only the task's source documents. Do not create or change any file. Reply with ONLY a JSON list, one object per id: [{"id": <as given>, "value": <your derived number>, "units": "<units>", "method": "<the independent method, one line>", "basis": [{"factor": <number>, "clause": "<document plus clause>"}]}]."""
 
 ANCHOR_ARBITER = """You arbitrate a disagreement about analysis quantities. You get the engineer's values with their basis, and an independent re-derivation of the same quantities. For each conflicting id, decide which side used a wrong assumption, load case, factor or unit, and name it with its document and clause; if you cannot decide, reply UNRESOLVED for that id. Compute with code where needed. Never read /tmp/ple or any output folder. Do not create or change any file. Reply with a numbered list, one line per conflicting id: either "the wrong assumption is ..., per <document and clause>" or "UNRESOLVED"."""
 
@@ -1290,6 +1290,28 @@ async def _solve(session):
   search_rounds = 0
   search_messages = 0
   search_requested = False
+  search_results = {}
+  objective_conflict = False
+
+  async def extra_sweep() -> None:
+    """Runs one search sweep outside the 3-sweep limit (D12).
+
+    After an objective conflict was fixed: the sweep logs whether the
+    corrected evaluator still shows a gap; no fix message is sent, the
+    message limit stays as it is. Never raises.
+
+    Args:
+      None. Mutates `search_rounds` (nonlocal).
+    """
+    nonlocal search_rounds
+    try:
+      if not time_for(until(CHECK_SHARE / 2)):
+        return
+      search_rounds += 1
+      for entry in await sweep_search():
+        await log_search(entry)
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"search: extra sweep failed: {type(exc).__name__}")
 
   async def sweep_search():
     """Runs one search sweep: `list`, then every problem (max 6).
@@ -1370,7 +1392,7 @@ async def _solve(session):
     if result is None:
       await session.log(
           f"search: round={search_rounds} problem={entry['name']} mode=-"
-          f" evals=- feasible=- current=- best=- gap=-"
+          f" evals=- feasible=- current=- best=- gap=- inert=-"
           f" ({str(entry.get('error', ''))[:120]})"
       )
       return
@@ -1384,6 +1406,7 @@ async def _solve(session):
         f" best={value(result.get('objective'))}"
         f" gap={'-' if gap is None else f'{gap:.1f}%'}"
         f" distinct={value(result.get('distinct_objectives'))}"
+        f" inert={len(result.get('inert') or [])}"
     )
 
   def fake_evaluator(result):
@@ -1422,6 +1445,7 @@ async def _solve(session):
         )
         continue
       gap = search_gap(result)
+      inert = [str(v) for v in (result.get("inert") or [])]
       if fake_evaluator(result):
         parts.append(
             f"## Problem {name}\nThe objective is the same for every"
@@ -1430,6 +1454,13 @@ async def _solve(session):
             " design it must reproduce the value you reported."
         )
         continue
+      if inert:
+        parts.append(
+            f"## Problem {name}\nThese variables have no effect in"
+            f" evaluate.py: {', '.join(inert)}. In reality each one"
+            " changes a cost, a capacity or a limit. Model them, or"
+            " remove them and say why."
+        )
       if not result.get("feasible"):
         rejected = result.get("rejected_by") or {}
         counts = (
@@ -1543,10 +1574,15 @@ async def _solve(session):
         entries = await sweep_search()
         for entry in entries:
           await log_search(entry)
+        search_results.update({
+            entry["name"]: entry["result"]
+            for entry in entries if entry.get("result") is not None
+        })
         done = all(
             (result := entry.get("result")) is not None
             and result.get("feasible")
             and not fake_evaluator(result)
+            and not result.get("inert")
             and (gap := search_gap(result)) is not None
             and gap <= 0.5
             for entry in entries
@@ -1756,6 +1792,24 @@ async def _solve(session):
       elif stripped.startswith("- ") and section:
         (uncovered if section == "uncovered" else status).append(stripped[2:])
     return {"result": result, "uncovered": uncovered, "status": status}
+
+  def note_scan(scan):
+    """Remembers the register path from the latest clause scan (D12).
+
+    The worker may repackage the register between scans, so every fresh
+    scan updates the path; save_register_good and register_example then
+    work on the deliverable as it is now, not as the first scan found it.
+
+    Args:
+      scan: The dict returned by `scan_clauses`, or None.
+
+    Returns:
+      None. Mutates `current_register` (nonlocal).
+    """
+    nonlocal current_register
+    result = scan.get("result") if scan else None
+    if isinstance(result, dict) and result.get("register"):
+      current_register = str(result["register"])
 
   async def log_clauses(round_number, scan, decided=0, none_count=0,
                         needs_check=0):
@@ -2019,7 +2073,7 @@ async def _solve(session):
         return
       await log_clauses(1, scan)
       result = scan["result"]
-      current_register = result.get("register") or ""
+      note_scan(scan)
       missing = int(result.get("missing") or 0)
       uncited = [str(doc) for doc in result.get("uncited_docs") or []]
       if missing == 0 and not uncited:
@@ -2113,6 +2167,7 @@ async def _solve(session):
               summary = fix_reply
       scan = await scan_clauses()
       if scan is not None:
+        note_scan(scan)
         await log_clauses(
             2, scan, len(accepted), len(none_rows), len(needs_check)
         )
@@ -2185,6 +2240,7 @@ async def _solve(session):
       scan = await scan_clauses()
       if scan is None:
         return
+      note_scan(scan)
       result = scan["result"]
       rows = int(result.get("rows") or 0)
       missing = int(result.get("missing") or 0)
@@ -2211,6 +2267,7 @@ async def _solve(session):
             until(CHECK_SHARE / 2),
         )
         after = await scan_clauses()
+        note_scan(after)
         after_rows = int(after["result"].get("rows") or 0) if after else "?"
         after_missing = (
             int(after["result"].get("missing") or 0) if after else missing
@@ -2312,14 +2369,21 @@ async def _solve(session):
   await run_search()
 
   async def run_anchors() -> bool:
-    """Cross-checks the worker's analysis quantities blind.
+    """Cross-checks the worker's analysis quantities and objective blind.
 
     Reads /tmp/ple/anchors.json (the worker writes it when the ledger has
-    "analysis" rows). A fresh READ_ONLY conversation re-derives each
-    quantity from the task's source documents without ever seeing the
-    value or basis, through a `BlindSession` that refuses /tmp/ple and any
-    output folder; a refused call leaks nothing, so the reply still counts
-    and the number of refusals is logged. A relative difference above
+    "analysis" rows) and adds one objective anchor per problem in
+    /tmp/ple/space.json (at most 3): "objective of design {current}",
+    with the units and goal from the problem and the evaluator's
+    current_objective as the engineer's value. A fresh READ_ONLY
+    conversation re-derives each quantity from the task's source
+    documents without ever seeing the value or basis, through a
+    `BlindSession` that refuses /tmp/ple and any output folder; a refused
+    call leaks nothing, so the reply still counts and the number of
+    refusals is logged. The objective anchors run even when anchors.json
+    is missing, and the blind agent is asked for the objective's main
+    components too, each with its own number, so the arbiter can see
+    which component differs. A relative difference above
     ANCHOR_TOLERANCE percent (of the larger magnitude) is a conflict. All
     conflicts go to ONE arbiter conversation, whose verdict is sent ONCE to
     the worker: fix per the named wrong assumption, and design for the
@@ -2327,13 +2391,15 @@ async def _solve(session):
     round, never raises: a failure costs the log line only.
 
     Args:
-      None. Mutates `summary` (nonlocal).
+      None. Mutates `summary`, `objective_conflict` (nonlocal).
 
     Returns:
       Whether a finding was sent to the worker conversation (the caller
-      re-runs the gate after it).
+      re-runs the gate after it, and re-runs the search once more when
+      the objective was among the conflicts).
     """
-    nonlocal summary
+    nonlocal summary, objective_conflict
+    objective_conflict = False
     if not ANCHORS or not LEDGER:
       return False
     try:
@@ -2341,14 +2407,55 @@ async def _solve(session):
         raw = (await session.read_file("/tmp/ple/anchors.json")).decode(
             "utf-8", "replace"
         )
+        parsed = json.loads(raw)
       except Exception:  # pylint: disable=broad-except
-        return False
+        parsed = None
+      anchors = parsed if isinstance(parsed, list) else []
+      checks = [
+          anchor for anchor in anchors
+          if isinstance(anchor, dict) and anchor.get("id") is not None
+      ]
+      objective_anchors = []
       try:
-        anchors = json.loads(raw)
-      except ValueError:
-        return False
-      if not isinstance(anchors, list):
-        return False
+        space = json.loads(
+            (await session.read_file(f"{LEDGER_DIR}/space.json")).decode(
+                "utf-8", "replace"
+            )
+        )
+        problems = (
+            space.get("problems")
+            if isinstance(space, dict) else None
+        )
+        for problem in (problems or [])[:3]:
+          if not isinstance(problem, dict):
+            continue
+          current = problem.get("current")
+          result = search_results.get(str(problem.get("name")))
+          value = (
+              result.get("current_objective")
+              if isinstance(result, dict) else None
+          )
+          if not isinstance(current, dict) or not current:
+            continue
+          if not isinstance(value, (int, float)):
+            continue
+          objective_anchors.append({
+              "id": (
+                  "objective of design "
+                  + json.dumps(current, sort_keys=True)
+              ),
+              "name": (
+                  "objective of the delivered design:"
+                  f" {problem.get('name')}"
+              ),
+              "units": problem.get("units", ""),
+              "goal": problem.get("goal", ""),
+              "design": current,
+              "value": float(value),
+          })
+      except Exception:  # pylint: disable=broad-except
+        objective_anchors = []
+      checks.extend(objective_anchors)
       ask = [
           {
               "id": anchor.get("id"),
@@ -2356,8 +2463,17 @@ async def _solve(session):
               "units": anchor.get("units"),
               "case": anchor.get("case"),
           }
-          for anchor in anchors
-          if isinstance(anchor, dict) and anchor.get("id") is not None
+          for anchor in checks
+          if not isinstance(anchor.get("design"), dict)
+      ] + [
+          {
+              "id": anchor["id"],
+              "name": anchor["name"],
+              "units": anchor["units"],
+              "goal": anchor["goal"],
+              "design": anchor["design"],
+          }
+          for anchor in objective_anchors
       ]
       if not ask or not time_for(until(CHECK_SHARE / 2)):
         return False
@@ -2390,7 +2506,7 @@ async def _solve(session):
         if isinstance(item, dict) and item.get("id") is not None:
           by_id[anchor_key(item["id"])] = item
       conflicts = []
-      for anchor in anchors:
+      for anchor in checks:
         if not isinstance(anchor, dict) or anchor.get("id") is None:
           continue
         item = by_id.get(anchor_key(anchor["id"]))
@@ -2406,7 +2522,13 @@ async def _solve(session):
         ) * 100
         if diff > ANCHOR_TOLERANCE:
           conflicts.append(anchor)
-      await session.log(f"anchors: n={len(anchors)} conflicts={len(conflicts)}")
+      objective_conflict = bool(objective_anchors) and any(
+          anchor in objective_anchors for anchor in conflicts
+      )
+      await session.log(
+          f"anchors: n={len(checks)} conflicts={len(conflicts)}"
+          f" obj={len(objective_anchors)}"
+      )
       if not conflicts or not time_for(until(CHECK_SHARE / 2)):
         return False
       verdict = await agent(
@@ -2416,15 +2538,27 @@ async def _solve(session):
               session,
               "## Engineer's values\n"
               f"{json.dumps(conflicts)}\n\n## Independent derivations\n"
+              # for a conflicting objective anchor, its component entries
+              # go along, so the arbiter sees which component differs
               + json.dumps(
                   [
                       item
                       for item in derived
                       if isinstance(item, dict)
-                      and any(
-                          anchor_key(item.get("id"))
-                          == anchor_key(anchor.get("id"))
-                          for anchor in conflicts
+                      and item.get("id") is not None
+                      and (
+                          any(
+                              anchor_key(item.get("id"))
+                              == anchor_key(anchor.get("id"))
+                              for anchor in conflicts
+                          )
+                          or any(
+                              isinstance(anchor.get("design"), dict)
+                              and str(item["id"]).startswith(
+                                  str(anchor.get("id"))
+                              )
+                              for anchor in conflicts
+                          )
                       )
                   ]
               ),
@@ -2463,6 +2597,8 @@ async def _solve(session):
 
   await run_gate()
   if await run_anchors():
+    if objective_conflict:
+      await extra_sweep()
     await run_gate()
   await run_clause_gate()
   await run_register_gate()

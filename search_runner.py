@@ -63,8 +63,8 @@ def alarm(*_):
   raise TimeoutError("evaluation too slow")
 
 
-def call(job):
-  """(x, rank, objective, failing limits, error); a lower rank is better."""
+def probe(job):
+  """(feasible, objective, ratios, error) for one point, 20 s cap."""
   problem, goal, x = job
   signal.signal(signal.SIGALRM, alarm)
   signal.alarm(EVAL_SEC)
@@ -73,16 +73,25 @@ def call(job):
     value = float(r["objective"])
     ratios = {str(k): float(v) for k, v in (r.get("ratios") or {}).items()}
     if not math.isfinite(value) or any(math.isnan(v) for v in ratios.values()):
-      return x, None, None, [], "non-finite result"
-    over = {k: v for k, v in ratios.items() if v > 1 + 1e-9}
-    if r["feasible"] and not over:
-      return x, (0, -value if goal == "max" else value), value, [], None
-    excess = sum(min(v - 1, 1e6) for v in over.values()) if over else 1e6
-    return x, (1, excess), value, sorted(over) or ["infeasible (no ratio over 1)"], None
+      return r.get("feasible"), None, {}, "non-finite result"
+    return r.get("feasible"), value, ratios, None
   except Exception as exc:  # an unusable point, never a crash of the search
-    return x, None, None, [], f"{type(exc).__name__}: {exc}"[:160]
+    return None, None, {}, f"{type(exc).__name__}: {exc}"[:160]
   finally:
     signal.alarm(0)
+
+
+def call(job):
+  """(x, rank, objective, failing limits, error); a lower rank is better."""
+  problem, goal, x = job
+  feasible, value, ratios, error = probe(job)
+  if error or value is None:
+    return x, None, None, [], error
+  over = {k: v for k, v in ratios.items() if v > 1 + 1e-9}
+  if feasible and not over:
+    return x, (0, -value if goal == "max" else value), value, [], None
+  excess = sum(min(v - 1, 1e6) for v in over.values()) if over else 1e6
+  return x, (1, excess), value, sorted(over) or ["infeasible (no ratio over 1)"], None
 
 
 def grid(v):
@@ -117,6 +126,62 @@ def check(p):
       raise ValueError(f"variable {v.get('name')} needs options, or min and max")
 
 
+def spread(v):
+  """Up to 5 values spread over the variable's range, ends included."""
+  g = grid(v)
+  if g:
+    if len(g) <= 5:
+      return g
+    step = (len(g) - 1) / 4
+    return list(dict.fromkeys(g[round(i * step)] for i in range(5)))
+  lo, hi = v["min"], v["max"]
+  return [lo + (hi - lo) * i / 4 for i in range(5)]
+
+
+def inert(p, x, pool, seconds_left):
+  """Names of the variables evaluate.py ignores (D12).
+
+  From `x`, each variable alone takes up to 5 values spread over its
+  range; a variable is inert when no probe moves the objective or any
+  ratio beyond float noise. A failed probe is not evidence of inertia.
+
+  Args:
+    p: The problem dict.
+    x: The base design, the best point or the delivered design.
+    pool: A multiprocessing pool for the probes.
+    seconds_left: Callable returning the seconds still allowed.
+
+  Returns:
+    The inert variable names, in the problem's order.
+  """
+  _, base_value, base_ratios, error = probe((p["name"], p["goal"], dict(x)))
+  if error or base_value is None:
+    return []
+  dead = []
+  for v in p["variables"]:
+    if seconds_left() <= 10:
+      break
+    jobs = [
+        (p["name"], p["goal"], {**x, v["name"]: o})
+        for o in spread(v)
+        if json.dumps({**x, v["name"]: o}, sort_keys=True) != json.dumps(x, sort_keys=True)
+    ]
+    if not jobs:
+      continue
+    moved = False
+    for _, value, ratios, err in pool.map(probe, jobs, chunksize=1):
+      if err or value is None:
+        continue
+      if abs(value - base_value) > 1e-9 * max(abs(value), abs(base_value), 1.0):
+        moved = True
+      for k, r in ratios.items():
+        if abs(r - base_ratios.get(k, r)) > 1e-9 * max(abs(r), 1.0):
+          moved = True
+    if not moved:
+      dead.append(v["name"])
+  return dead
+
+
 def run(p, seconds):
   check(p)
   start, rng = time.time(), random.Random(1)
@@ -125,7 +190,11 @@ def run(p, seconds):
   out = os.path.join(BASE, f"best_{slug}.json")
   seen, scored, rejected, errors = set(), [], {}, {}
   values = []  # every objective a successful evaluation returned
-  left = lambda: seconds - (time.time() - start)
+  # the dead-variable sweep keeps a reserve, so a search that runs to the
+  # last second cannot push it out of the harness's 295 s timeout
+  reserve = min(45.0, seconds * 0.2)
+  left = lambda: seconds - (time.time() - start) - reserve
+  real_left = lambda: seconds - (time.time() - start)
 
   def note(result):
     x, rank, value, over, error = result
@@ -216,6 +285,16 @@ def run(p, seconds):
           if left() <= 0:
             break
       complete = not active or not free
+    # dead-variable sweep (D12): from the best point (or the delivered
+    # design), vary each variable alone over up to 5 values; one that
+    # moves neither the objective nor any ratio is inert
+    base = min(scored, key=lambda s: s[0])[2] if scored else (starts[0] if starts else None)
+    dead = []
+    if base is not None and real_left() > 10:
+      try:
+        dead = inert(p, base, pool, real_left)
+      except Exception:
+        dead = []
   scored.sort(key=lambda s: s[0])
   result = {"problem": name, "goal": goal, "mode": mode, "complete": complete, "evaluations": total,
             "feasible": bool(scored) and scored[0][0][0] == 0,
@@ -226,6 +305,7 @@ def run(p, seconds):
             "objective_min": min(values) if values else None,
             "objective_max": max(values) if values else None,
             "distinct_objectives": len(set(values)),
+            "inert": dead,
             "rejected_by": dict(sorted(rejected.items(), key=lambda k: -k[1])[:8]),
             "errors": dict(sorted(errors.items(), key=lambda k: -k[1])[:4])}
   with open(out, "w", encoding="utf-8") as f:
