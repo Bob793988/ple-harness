@@ -1671,12 +1671,22 @@ async def _solve(session):
       return f"(open {path} with your tools to see the columns)"
     return "\n".join(lines)
 
-  def clause_batch_message(batch, example):
-    """Builds one decider message: task, format example, numbered clauses."""
+  def clause_batch_message(numbered, example):
+    """Builds one decider message: task, format example, numbered clauses.
+
+    Args:
+      numbered: (number, row) pairs; the numbers are the clause's batch
+        numbers, kept on the re-ask so an answer cannot land on the wrong
+        document.
+      example: The register's first rows, as the format example.
+
+    Returns:
+      The decider's user message text.
+    """
     lines = "\n".join(
         f"- {number}. {row.get('document', '?')} |"
         f" {row.get('clause', '?')} | {row.get('text', '')}"
-        for number, row in enumerate(batch, 1)
+        for number, row in numbered
     )
     return (
         f"## Task\n{task}\n\n## Format example (first rows of the current"
@@ -1699,7 +1709,9 @@ async def _solve(session):
     """Runs the batched decision loop once over the uncovered clauses.
 
     Batches of 20 (max 8), each a fresh READ_ONLY conversation; a batch
-    with unanswered clause numbers is asked once more for those only.
+    with unanswered clause numbers is asked once more for those only,
+    keeping the original batch numbers, and only those numbers are
+    accepted from the second reply.
     Verdicts are validated in harness code: a "row" whose value prints a
     number the clause does not print goes to needs_check, never to the
     register. Accepted rows land in /tmp/ple/register_rows.json and "none"
@@ -1721,10 +1733,14 @@ async def _solve(session):
         break
       reply = await agent(
           session,
-          conversation(DECIDER, session, clause_batch_message(batch, example)),
+          conversation(
+              DECIDER, session,
+              clause_batch_message(list(enumerate(batch, 1)), example)
+          ),
           READ_ONLY,
           until(CHECK_SHARE / 2),
       )
+      numbered = list(enumerate(batch, 1))
       by_n = {}
       for decision in parse_decisions(reply):
         if isinstance(decision, dict) and "n" in decision:
@@ -1733,9 +1749,7 @@ async def _solve(session):
           except ValueError:
             continue
           by_n.setdefault(number, decision)
-      missing = [
-          row for number, row in enumerate(batch, 1) if number not in by_n
-      ]
+      missing = [(n, row) for n, row in numbered if n not in by_n]
       if missing and time_for(until(CHECK_SHARE / 2)) and budget_ok():
         again = await agent(
             session,
@@ -1745,14 +1759,16 @@ async def _solve(session):
             READ_ONLY,
             until(CHECK_SHARE / 2),
         )
+        allowed = {n for n, _ in missing}
         for decision in parse_decisions(again):
           if isinstance(decision, dict) and "n" in decision:
             try:
               number = int(str(decision["n"]).strip())
             except ValueError:
               continue
-            by_n.setdefault(number, decision)
-      for number, row in enumerate(batch, 1):
+            if number in allowed:
+              by_n.setdefault(number, decision)
+      for number, row in numbered:
         decision = by_n.get(number)
         if decision is None:
           needs_check.append(row)

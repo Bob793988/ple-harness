@@ -224,7 +224,10 @@ class AgentStub:
                fix_reply="summary", ask_reply="summary"):
     self.blind_reply = blind_reply
     self.arbiter_reply = arbiter_reply
-    self.decider_reply = decider_reply
+    self.decider_replies = (
+        list(decider_reply) if isinstance(decider_reply, list)
+        else [decider_reply])
+    self.decider_calls_n = 0
     self.merge_reply = merge_reply
     self.fix_reply = fix_reply
     self.ask_reply = ask_reply
@@ -240,7 +243,10 @@ class AgentStub:
     if "arbitrate a disagreement" in system:
       return self.arbiter_reply
     if "You decide which clauses" in system:
-      return self.decider_reply
+      reply = self.decider_replies[
+          min(self.decider_calls_n, len(self.decider_replies) - 1)]
+      self.decider_calls_n += 1
+      return reply
     if "Keep every existing correct row" in system:
       return self.merge_reply
     last_user = texts[-1]
@@ -338,6 +344,57 @@ def case_1():
       == "base shear")
   check("1: 2.1 does not collide with 2.10",
       not any(row["clause"] == "2.10" for row in rows))
+
+
+def case_1b():
+  """Fix 1 follow-up: the re-ask keeps the original batch numbers."""
+  six = [
+      {"document": "wind.md", "clause": "2.1",
+       "text": "The design wind speed shall not exceed 40 m/s."},
+      {"document": "seismic.md", "clause": "3.2",
+       "text": "The base shear shall be computed per the code."},
+      {"document": "wind.md", "clause": "2.2",
+       "text": "Loads shall be combined with a factor of 1.35."},
+      {"document": "wind.md", "clause": "4.1",
+       "text": "Deflections are limited to serviceability limits."},
+      {"document": "seismic.md", "clause": "3.5",
+       "text": "Diaphragm shear shall not exceed 300 kN."},
+      {"document": "seismic.md", "clause": "5.1",
+       "text": "Drift limits follow the referenced standard."},
+  ]
+  first = json.dumps([
+      {"n": 1, "verdict": "row", "requirement": "wind speed", "value": "40",
+       "units": "m/s", "items": "tower"},
+      {"n": 3, "verdict": "row", "requirement": "load combination",
+       "value": "1.35", "units": "-", "items": "tower"},
+      {"n": 4, "verdict": "none", "reason": "background"},
+      {"n": 6, "verdict": "none", "reason": "scope"},
+  ])
+  second = json.dumps([
+      {"n": 2, "verdict": "none", "reason": "scope statement"},
+      {"n": 5, "verdict": "row", "requirement": "diaphragm shear",
+       "value": "300", "units": "kN", "items": "roof"},
+  ])
+  session = Session(clause_outputs=[clause_out(6)], uncovered=six)
+  stub = AgentStub(decider_reply=[first, second])
+  run_case(session, stub)
+  decider_prompts = [
+      "\n".join(str(m.get("content", "")) for m in messages)
+      for messages in stub.calls
+      if "You decide which clauses" in str(messages[0].get("content", ""))]
+  check("1b: two decider conversations", len(decider_prompts) == 2)
+  check("1b: the re-ask keeps the original numbers",
+      "- 2. seismic.md | 3.2 |" in decider_prompts[1]
+      and "- 5. seismic.md | 3.5 |" in decider_prompts[1]
+      and "- 1. " not in decider_prompts[1])
+  rows = json.loads(session.written["/tmp/ple/register_rows.json"])
+  check("1b: the row verdict lands on its own document",
+      any(row["clause"] == "3.5" and row["requirement"] == "diaphragm shear"
+          and row["document"] == "seismic.md" for row in rows)
+      and not any(row["clause"] == "3.2" for row in rows))
+  nones = json.loads(session.written["/tmp/ple/no_requirements.json"])
+  check("1b: the none verdict lands on clause 3.2", any(
+      entry["clause"] == "3.2" for entry in nones))
 
 
 def case_2():
@@ -609,6 +666,7 @@ def case_10():
 
 def main():
   case_1()
+  case_1b()
   case_2()
   case_3()
   case_4()
