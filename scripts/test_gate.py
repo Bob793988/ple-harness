@@ -28,6 +28,7 @@ import time.
 
 import asyncio
 import importlib
+import json
 import os
 import pathlib
 import sys
@@ -75,10 +76,12 @@ class GateSession:
     self.exec_count = 0
     self.exec_commands = []
     self.exec_timeouts = []
+    self.token_used = 0
     self.logs = []
+    self._time = None
 
   def time_left(self):
-    return None
+    return self._time
 
   async def log(self, text):
     self.logs.append(text)
@@ -118,7 +121,7 @@ class AgentStub:
     return out
 
 
-def run_case(ledger_on, exec_result):
+def run_case(ledger_on, exec_result, tokens=None, time_left=None):
   """Reloads harness with LEDGER set, runs solve(), returns (session, stub)."""
   os.environ["LEDGER"] = "1" if ledger_on else "0"
   import harness  # noqa: PLC0415
@@ -127,6 +130,10 @@ def run_case(ledger_on, exec_result):
   stub = AgentStub()
   harness.agent = stub
   session = GateSession(exec_result)
+  if tokens is not None:
+    session.token_used = tokens
+  if time_left is not None:
+    session._time = time_left
   summary = asyncio.run(harness.solve(session))
   assert summary, summary
   return session, stub
@@ -177,6 +184,52 @@ def main():
   assert not any(gate_fix_marker in t for t in stub.user_texts()), (
       "an empty ledger must not trigger a gate round")
   assert not any(gate_missing_marker in t for t in stub.user_texts())
+
+  # D10-B margin: a passing gate with an analysis row over MARGIN triggers
+  # exactly one redesign round naming the row
+  margin_result = {"exit_code": 0, "output": json.dumps([
+      {"id": "L1", "demand": 90, "limit": 100, "ratio": 0.9, "pass": True,
+       "demand_source": "analysis"}])}
+  session, stub = run_case(True, margin_result)
+  assert any("gate: margin_rows=1" in line for line in session.logs), (
+      session.logs)
+  margin_texts = [
+      t for t in stub.user_texts() if "required design margin" in t]
+  assert len(margin_texts) == 1, margin_texts
+  assert "L1" in margin_texts[0] and "0.85" in margin_texts[0], margin_texts[0]
+
+  # "given" rows never get a margin round
+  given_result = {"exit_code": 0, "output": json.dumps([
+      {"id": "L1", "demand": 90, "limit": 100, "ratio": 0.9, "pass": True,
+       "demand_source": "given"}])}
+  session, stub = run_case(True, given_result)
+  assert any("gate: margin_rows=0" in line for line in session.logs)
+  assert not any(
+      "required design margin" in t for t in stub.user_texts())
+
+  # margin is code now: the prose left both prompts, the ledger asks for
+  # demand_source and the evaluate.py division
+  session, stub = run_case(True, OK_RESULT)
+  import harness as harness_module
+  assert "demand_source" in harness_module.WORKER_LEDGER
+  assert 'divide every "analysis" ratio in it by 0.85' in (
+      harness_module.WORKER_LEDGER)
+  assert "re-analysed on cases you are not shown" not in (
+      harness_module.WORKER_LEDGER)
+  assert "re-analysed on cases you are not shown" not in harness_module.GATE_FIX
+  assert harness_module.RETRY_WAITS == (5, 15, 30, 60, 120, 300, 600, 900)
+
+  # D10-B token guard: above 70% no optional step starts, FINALIZE still runs
+  session, stub = run_case(
+      True, OK_RESULT, tokens=80_000_000, time_left=10_000)
+  assert not any(
+      "required design margin" in t for t in stub.user_texts()), (
+      "the margin round is an optional step")
+  assert not any(
+      "A reviewer checked your files" in t for t in stub.user_texts()), (
+      "verifier fix rounds are optional steps")
+  assert any(line.startswith("finalize:") for line in session.logs), (
+      session.logs)
 
   print("gate checks: 5/5 passed")
 
