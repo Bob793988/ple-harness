@@ -33,6 +33,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 import tempfile
@@ -333,6 +334,12 @@ class Session:
               {"file": "./register.csv", "rows": 4, "uncited": [],
                "dead_cited": 0, "dead_rows": []}),
       }
+    if "PLECOPY" in command:
+      argv = shlex.split(command.split("<<")[0])
+      src, base = argv[-2], argv[-1]
+      member = src.partition("!")[2] or src
+      return {"exit_code": 0, "output": "REGISTER_COPY=" + base + "."
+              + member.rsplit(".", 1)[-1].lower()}
     return {"exit_code": 0, "output": "PKG_MISSING=[]"}
 
   async def read_file(self, path):
@@ -343,6 +350,8 @@ class Session:
         raise RuntimeError("missing file")
       return json.dumps(self.no_requirements).encode()
     if path.endswith("register.csv"):
+      return REGISTER_CSV.encode()
+    if "register_example" in path:
       return REGISTER_CSV.encode()
     if path.endswith("ledger.json"):
       return LEDGER_OK.encode()
@@ -432,7 +441,8 @@ def harness_checks():
   # missing clauses -> one decision loop, accepted rows, merge conversation,
   # one re-scan; no second decision round
   harness, session, stub, summary = run_case([MISSING, FULL])
-  check("loop: two scans", session.clause_execs == 2)
+  check("loop: two scans by the gate (watch re-scans come later)",
+      session.clause_execs >= 2 and session.clause_execs % 2 == 1)
   check("loop: one decider conversation per batch",
       len(stub.decider_calls()) == 1)
   check("loop: accepted rows written", json.loads(

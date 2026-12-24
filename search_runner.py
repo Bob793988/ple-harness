@@ -124,10 +124,13 @@ def run(p, seconds):
   slug = re.sub(r"[^A-Za-z0-9_-]", "_", str(name))
   out = os.path.join(BASE, f"best_{slug}.json")
   seen, scored, rejected, errors = set(), [], {}, {}
+  values = []  # every objective a successful evaluation returned
   left = lambda: seconds - (time.time() - start)
 
   def note(result):
     x, rank, value, over, error = result
+    if error is None and isinstance(value, (int, float)):
+      values.append(float(value))
     for k in over:
       rejected[k] = rejected.get(k, 0) + 1
     if error:
@@ -220,6 +223,9 @@ def run(p, seconds):
             "current_feasible": current is not None and current[0][0] == 0,
             "current_objective": current[1] if current else None,
             "current_failing": current[3] if current else [],
+            "objective_min": min(values) if values else None,
+            "objective_max": max(values) if values else None,
+            "distinct_objectives": len(set(values)),
             "rejected_by": dict(sorted(rejected.items(), key=lambda k: -k[1])[:8]),
             "errors": dict(sorted(errors.items(), key=lambda k: -k[1])[:4])}
   with open(out, "w", encoding="utf-8") as f:

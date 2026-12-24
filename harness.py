@@ -48,6 +48,18 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     else "xhigh" if any(m in MODEL.lower() for m in XHIGH_EFFORT_MODELS)
     else "high"
 )
+# Reasoning-effort step-down on rate limits (D11): after 4 consecutive 429s
+# a request steps one level down the ladder - the model's default, then
+# high, medium, low (levels at or above the default are skipped) - and after
+# every 2 more 429s another step. The lower level holds for the next 10
+# requests, then one level up is tried. Only 429s step down; waits are
+# unchanged. EFFORT_FALLBACK=0 restores the single-level behavior.
+EFFORT_FALLBACK = os.environ.get("EFFORT_FALLBACK", "1") == "1"
+EFFORT_ORDER = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+EFFORT_LADDER = [EFFORT] + [
+    level for level in ("high", "medium", "low")
+    if EFFORT_ORDER[level] < EFFORT_ORDER.get(EFFORT, 4)
+]
 # a fix round wraps up this long before the time limit, and a wrap-up call may
 # take as long
 WRAP_UP_SEC = 240
@@ -116,6 +128,19 @@ try:
     CLAUSE_SCAN = _clause_file.read()
 except OSError:
   CLAUSE_SCAN = ""
+# Byte-exact register copy (D11 review): scan_clauses reports a register
+# inside an archive as "path!member", which read_file cannot open, and a
+# text round-trip corrupts xlsx. The copy runs inside the container and
+# writes the member's bytes out verbatim. Lead-tested script.
+REGISTER_COPY = """\
+import sys, zipfile
+src, base = sys.argv[1], sys.argv[2]
+path, _, member = src.partition("!")
+data = zipfile.ZipFile(path).read(member) if member else open(path, "rb").read()
+out = base + "." + (member or path).rsplit(".", 1)[-1].lower()
+open(out, "wb").write(data)
+print("REGISTER_COPY=" + out)
+"""
 # Design margin (D9-B, code since D10-B): the design is re-analysed on cases
 # the agent is not shown, so ledger rows whose demand is a model response
 # (demand_source "analysis") must keep their ratio at or under MARGIN. The
@@ -960,6 +985,11 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
   `session.final_message` with each non-empty response. The step also wraps
   up once `session.token_used` reaches `budget_share` of `TOKEN_BUDGET`,
   whether or not the step is final, so a runaway worker is stopped too.
+  Consecutive 429s step the request down `EFFORT_LADDER` and hold the lower
+  level for the following requests; the hold counts down inside the loop,
+  so a long step recovers to the higher level instead of staying low. A
+  step-down also restarts the retry waits, so reaching a lower level does
+  not take the whole ladder of waits.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -975,6 +1005,14 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  ladder = EFFORT_LADDER if EFFORT_FALLBACK else [EFFORT]
+  idx = min(getattr(session, "effort_idx", 0), len(ladder) - 1)
+  hold = getattr(session, "effort_hold", 0)
+  # after the 10-request hold at a stepped-down level, try one level up
+  if hold == 0 and idx > 0:
+    idx -= 1
+    hold = 10
+  fours = 0  # consecutive 429s within this request
   while True:
     left = session.time_left()  # None when the task has no time limit
     used = getattr(session, "token_used", 0)
@@ -1005,7 +1043,7 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
               messages=marked(messages),
               tools=tools,
               tool_choice="none" if wrap_up else "auto",
-              reasoning_effort=EFFORT,
+              reasoning_effort=ladder[idx],
               max_completion_tokens=MAX_OUTPUT_TOKENS,
           ),
           timeout,
@@ -1019,10 +1057,35 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
         return head
       continue
     except openai.APIError as exc:
+      if getattr(exc, "status_code", None) == 429:
+        fours += 1
+        if (
+            EFFORT_FALLBACK
+            and (fours == 4 or (fours > 4 and (fours - 4) % 2 == 0))
+            and idx < len(ladder) - 1
+        ):
+          idx += 1
+          hold = 10
+          waits = iter(RETRY_WAITS)
+          session.effort_idx = idx
+          session.effort_hold = hold
+          await session.log(f"effort: {ladder[idx]} after {fours} x 429")
+      else:
+        fours = 0
       if await recover(session, messages, exc, waits, until):
         continue
       raise
     waits = iter(RETRY_WAITS)
+    fours = 0
+    if hold > 0:
+      hold -= 1
+      if hold == 0 and idx > 0:
+        # the hold ran out inside this step: one level back up, held again
+        idx -= 1
+        hold = 10
+        await session.log(f"effort: {ladder[idx]} restored")
+    session.effort_idx = idx
+    session.effort_hold = hold
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
       await session.usage(
@@ -1199,6 +1262,31 @@ async def _solve(session):
   gate_detail = "(not run)"
   register_rounds = 0
   clause_rounds = 0
+  # Register-overwrite protection (D11): the clause gate's fresh merge
+  # conversations extend the register, but the worker conversation does not
+  # know and rebuilds the package from its own old script. A pending note is
+  # prefixed to the next message sent to `work`; the good register is saved
+  # after the clause gate and restored when a later round shrinks it.
+  register_note = ""
+  register_good = None
+  saved_rows = 0
+  saved_missing = 0
+  restores = 0
+
+  def to_work(content):
+    """Appends a user message to `work`, prefixing a pending register note.
+
+    Args:
+      content: The message text for the worker.
+
+    Returns:
+      None. Mutates `register_note` (nonlocal): the pending note prefixes
+      the first message and is then cleared.
+    """
+    nonlocal register_note
+    text = f"{register_note}\n\n{content}" if register_note else content
+    register_note = ""
+    work.append({"role": "user", "content": text})
   search_rounds = 0
   search_messages = 0
   search_requested = False
@@ -1295,7 +1383,24 @@ async def _solve(session):
         f" current={value(result.get('current_objective'))}"
         f" best={value(result.get('objective'))}"
         f" gap={'-' if gap is None else f'{gap:.1f}%'}"
+        f" distinct={value(result.get('distinct_objectives'))}"
     )
+
+  def fake_evaluator(result):
+    """Whether the objective is a constant over at least 10 evaluations."""
+    try:
+      evals = int(result.get("evaluations") or 0)
+    except (TypeError, ValueError):
+      return False
+    return evals >= 10 and result.get("distinct_objectives") == 1
+
+  def never_rejected(result):
+    """Whether no point was rejected over at least 100 evaluations."""
+    try:
+      evals = int(result.get("evaluations") or 0)
+    except (TypeError, ValueError):
+      return False
+    return evals >= 100 and not (result.get("rejected_by") or {})
 
   def search_message(entries):
     """Builds the ONE per-sweep fix message covering every problem.
@@ -1317,6 +1422,14 @@ async def _solve(session):
         )
         continue
       gap = search_gap(result)
+      if fake_evaluator(result):
+        parts.append(
+            f"## Problem {name}\nThe objective is the same for every"
+            " design, so evaluate.py does not compute it. Calculate the"
+            " real objective from the source data; for the delivered"
+            " design it must reproduce the value you reported."
+        )
+        continue
       if not result.get("feasible"):
         rejected = result.get("rejected_by") or {}
         counts = (
@@ -1367,6 +1480,15 @@ async def _solve(session):
         )
     if not parts:
       return None
+    if any(
+        never_rejected(entry["result"])
+        for entry in entries
+        if entry.get("result") is not None
+    ):
+      parts.append(
+          "No limit ever rejects a design: check that every hard limit is"
+          " computed."
+      )
     return (
         "The design-space search found gaps the deliverables must close:\n\n"
         + "\n\n".join(parts)
@@ -1399,7 +1521,7 @@ async def _solve(session):
         if search_requested or not time_for(until(CHECK_SHARE / 2)):
           return
         search_requested = True
-        work.append({"role": "user", "content": SEARCH_REQUEST})
+        to_work(SEARCH_REQUEST)
         reply = await agent(
             session, work, TOOLS, until(CHECK_SHARE / 2), final=True
         )
@@ -1424,6 +1546,7 @@ async def _solve(session):
         done = all(
             (result := entry.get("result")) is not None
             and result.get("feasible")
+            and not fake_evaluator(result)
             and (gap := search_gap(result)) is not None
             and gap <= 0.5
             for entry in entries
@@ -1434,7 +1557,7 @@ async def _solve(session):
         if message is None or not time_for(until(CHECK_SHARE / 2)):
           return
         search_messages += 1
-        work.append({"role": "user", "content": message})
+        to_work(message)
         reply = await agent(
             session, work, TOOLS, until(CHECK_SHARE / 2), final=True
         )
@@ -1526,7 +1649,7 @@ async def _solve(session):
       message = GATE_MISSING
     else:
       message = f"{GATE_FIX}\n\nCheck output:\n{gate_detail}"
-    work.append({"role": "user", "content": message})
+    to_work(message)
     # Final-message protection: graders read final_message.md, so a short or
     # empty gate-round reply must never overwrite a real summary
     reply = (
@@ -1582,22 +1705,19 @@ async def _solve(session):
     named = "\n".join(
         f"- {row.get('id', '?')}: ratio {row['ratio']:g}" for row in over
     )
-    work.append({
-        "role": "user",
-        "content": (
-            "The hard-constraint gate PASSED, but these analysis rows use"
-            " less than the required design margin (the design is"
-            " re-analysed on cases you are not shown):\n" + named
-            + f"\nRedesign so every listed demand/limit ratio is at most"
-              f" {MARGIN:g}; do not relax a limit; cite the clause each"
-              " redesign satisfies. Update /tmp/ple/ledger.json (keep the"
-              " demand_source column) and /tmp/ple/check_ledger.py if the"
-              " design changed, re-run the check script. The objective"
-              " never gets a margin. Reply with the complete updated"
-              " summary of all deliverables, in the same format as your"
-              " previous summary."
-        ),
-    })
+    to_work(
+        "The hard-constraint gate PASSED, but these analysis rows use"
+        " less than the required design margin (the design is"
+        " re-analysed on cases you are not shown):\n" + named
+        + f"\nRedesign so every listed demand/limit ratio is at most"
+          f" {MARGIN:g}; do not relax a limit; cite the clause each"
+          " redesign satisfies. Update /tmp/ple/ledger.json (keep the"
+          " demand_source column) and /tmp/ple/check_ledger.py if the"
+          " design changed, re-run the check script. The objective"
+          " never gets a margin. Reply with the complete updated"
+          " summary of all deliverables, in the same format as your"
+          " previous summary."
+    )
     reply = (
         await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
     )
@@ -1658,12 +1778,57 @@ async def _solve(session):
         f" needs_check={needs_check}"
     )
 
+  async def copy_register(src, base):
+    """Copies a register deliverable to `base`.<ext>, byte for byte.
+
+    The deliverable may live inside an archive, which scan_clauses reports
+    as "path!member"; the copy runs inside the container so an xlsx
+    survives verbatim.
+
+    Args:
+      src: The register path, optionally "path!member" inside an archive.
+      base: The copy's path without extension; the script appends the
+        extension of the member or file.
+
+    Returns:
+      The copy's path, from the script's REGISTER_COPY line.
+
+    Raises:
+      RuntimeError: The script printed no REGISTER_COPY line.
+    """
+    check = await session.exec(
+        f"timeout 300 python3 - {shlex.quote(src)} {shlex.quote(base)}"
+        f" <<'PLECOPY'\n{REGISTER_COPY}PLECOPY",
+        timeout_sec=300,
+    )
+    out = str(check.get("output", ""))
+    mark = out.rfind("REGISTER_COPY=")
+    if mark == -1:
+      detail = [line for line in out.splitlines() if line.strip()]
+      raise RuntimeError(
+          detail[-1][:120] if detail else "no REGISTER_COPY line"
+      )
+    return out[mark + len("REGISTER_COPY=") :].splitlines()[0].strip()
+
   async def register_example(path):
-    """First rows of the current register, as the decider's format example."""
+    """First rows of the current register, as the decider's format example.
+
+    Reads from a byte-exact copy: a register inside an archive reaches the
+    harness as "path!member", which read_file cannot open, so without the
+    copy the decider would get no format example at all.
+
+    Args:
+      path: The register path, optionally "path!member" inside an archive.
+
+    Returns:
+      The register's first non-empty lines, or a fallback note when the
+      copy or the text decode fails (an xlsx stays binary).
+    """
     if not path:
       return "(no register deliverable found)"
     try:
-      data = (await session.read_file(path)).decode("utf-8", "replace")
+      copied = await copy_register(path, f"{LEDGER_DIR}/register_example")
+      data = (await session.read_file(copied)).decode("utf-8", "replace")
     except Exception:  # pylint: disable=broad-except
       return f"(open {path} with your tools to see the columns)"
     lines = [line for line in data.splitlines() if line.strip()][:5]
@@ -1844,7 +2009,7 @@ async def _solve(session):
     Args:
       None. Mutates `summary`, `clause_rounds` (nonlocal).
     """
-    nonlocal summary, clause_rounds, current_register
+    nonlocal summary, clause_rounds, current_register, register_note
     if not register_asked or not CLAUSES or not CLAUSE_SCAN:
       return
     gaps_sent = False
@@ -1921,21 +2086,24 @@ async def _solve(session):
               TOOLS,
               until(CHECK_SHARE / 2),
           )
+          register_note = (
+              "The register was extended by another engineer and is now"
+              " the master copy. Never regenerate it from your script:"
+              " read the current register, change only wrong rows, and"
+              " repackage it."
+          )
           gaps = design_gap_lines(merge_reply)
           if gaps and not gaps_sent:
             gaps_sent = True
             await session.log(f"clauses: design_gaps={len(gaps)}")
-            work.append({
-                "role": "user",
-                "content": (
-                    "A fresh review of the requirements register found"
-                    " requirements the current design does not meet:\n"
-                    + "\n".join(f"- {gap}" for gap in gaps)
-                    + "\n\nFix them, then reply with the complete updated"
-                    " summary of all deliverables, in the same format as"
-                    " your previous summary."
-                ),
-            })
+            to_work(
+                "A fresh review of the requirements register found"
+                " requirements the current design does not meet:\n"
+                + "\n".join(f"- {gap}" for gap in gaps)
+                + "\n\nFix them, then reply with the complete updated"
+                " summary of all deliverables, in the same format as"
+                " your previous summary."
+            )
             fix_reply = await agent(
                 session, work, TOOLS, until(CHECK_SHARE / 2), final=True
             )
@@ -1948,8 +2116,111 @@ async def _solve(session):
         await log_clauses(
             2, scan, len(accepted), len(none_rows), len(needs_check)
         )
+      await save_register_good(scan)
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"clauses: gate failed: {type(exc).__name__}")
+
+  async def save_register_good(scan):
+    """Copies the register and remembers its row and missing counts.
+
+    The copy is made inside the container as bytes, because the register
+    usually arrives as "path!member" inside an archive and a text
+    round-trip corrupts an xlsx; the saved file at
+    /tmp/ple/register_good.<ext> is what a restore rebuilds from. A later
+    scan that improves on the saved counts updates it (a legitimate
+    improvement, not a loss).
+
+    Args:
+      scan: The dict returned by `scan_clauses`, or None.
+
+    Returns:
+      None. Mutates `register_good`, `saved_rows`, `saved_missing`
+      (nonlocal); the counts are set only after the copy worked, and a
+      failed copy is logged.
+    """
+    nonlocal register_good, saved_rows, saved_missing
+    if not register_asked or not current_register:
+      return
+    result = scan.get("result") if scan else None
+    if not isinstance(result, dict):
+      return
+    try:
+      rows = int(result.get("rows") or 0)
+      missing = int(result.get("missing") or 0)
+    except (TypeError, ValueError):
+      return
+    try:
+      target = await copy_register(
+          current_register, f"{LEDGER_DIR}/register_good"
+      )
+    except Exception as exc:  # pylint: disable=broad-except
+      detail = str(exc) or type(exc).__name__
+      await session.log(f"clauses: save failed: {detail[:120]}")
+      return
+    register_good = target
+    saved_rows, saved_missing = rows, missing
+    await session.log(f"clauses: saved rows={rows} missing={missing}")
+
+  async def run_register_watch() -> None:
+    """Re-scans after later work rounds; restores a shrunken register.
+
+    After every work round that follows the clause gate, and after
+    FINALIZE, the clause scan runs again. Rows below 90% of the saved
+    count or a missing count grown by more than 5 mean the worker rebuilt
+    the package from its old script; ONE fresh CLAUSE_MERGE conversation
+    then restores the lost rows from register_good and
+    /tmp/ple/register_rows.json, keeping newer corrections. A scan that
+    improves on the saved copy updates it. At most 2 restores per run,
+    never raises.
+
+    Args:
+      None.
+    """
+    nonlocal restores
+    if not register_good or restores >= 2:
+      return
+    if not time_for(until(CHECK_SHARE / 2)):
+      return
+    try:
+      scan = await scan_clauses()
+      if scan is None:
+        return
+      result = scan["result"]
+      rows = int(result.get("rows") or 0)
+      missing = int(result.get("missing") or 0)
+      if rows >= saved_rows and missing <= saved_missing:
+        if rows > saved_rows or missing < saved_missing:
+          await save_register_good(scan)
+        return
+      if rows < 0.9 * saved_rows or missing > saved_missing + 5:
+        if not budget_ok():
+          return
+        restores += 1
+        message = (
+            f"{CLAUSE_MERGE}\n\n## Task\n{task}\n\n"
+            "The register lost rows in the last round. Restore it from"
+            f" {register_good} (the saved good copy) and"
+            f" {LEDGER_DIR}/register_rows.json: add back every lost row,"
+            " keep any newer corrections, change nothing else, and"
+            " repackage the register deliverable."
+        )
+        await agent(
+            session,
+            conversation(WORKER, session, message),
+            TOOLS,
+            until(CHECK_SHARE / 2),
+        )
+        after = await scan_clauses()
+        after_rows = int(after["result"].get("rows") or 0) if after else "?"
+        after_missing = (
+            int(after["result"].get("missing") or 0) if after else missing
+        )
+        await session.log(
+            f"clauses: restored rows={rows}->{after_rows}"
+            f" missing={after_missing}"
+        )
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"clauses: watch failed: {type(exc).__name__}")
 
   async def run_register_gate() -> None:
     """Checks the register deliverable cites every governing document.
@@ -2029,7 +2300,7 @@ async def _solve(session):
           " citation with the governing document that carries the"
           " requirement:\n" + "\n".join(f"- {row}" for row in dead_rows)
       )
-    work.append({"role": "user", "content": message})
+    to_work(message)
     # Final-message protection: graders read final_message.md, so a short or
     # empty register-round reply must never overwrite a real summary
     reply = (
@@ -2165,22 +2436,19 @@ async def _solve(session):
       if not verdict:
         return False
       await session.log(f"anchors: arbiter: {verdict[:300]}")
-      work.append({
-          "role": "user",
-          "content": (
-              "A blind re-derivation of your analysis quantities disagreed"
-              " with /tmp/ple/anchors.json; an arbiter compared both"
-              " derivations:\n"
-              + verdict[:2000]
-              + "\n\nFix the wrong assumption it names, with its citation;"
-              " for every conflict left UNRESOLVED, redesign the affected"
-              " checks for the higher of the two demands. Update"
-              " /tmp/ple/ledger.json and /tmp/ple/anchors.json if the design"
-              " changed, re-run the check script, then reply with the"
-              " complete updated summary of all deliverables, in the same"
-              " format as your previous summary."
-          ),
-      })
+      to_work(
+          "A blind re-derivation of your analysis quantities disagreed"
+          " with /tmp/ple/anchors.json; an arbiter compared both"
+          " derivations:\n"
+          + verdict[:2000]
+          + "\n\nFix the wrong assumption it names, with its citation;"
+          " for every conflict left UNRESOLVED, redesign the affected"
+          " checks for the higher of the two demands. Update"
+          " /tmp/ple/ledger.json and /tmp/ple/anchors.json if the design"
+          " changed, re-run the check script, then reply with the"
+          " complete updated summary of all deliverables, in the same"
+          " format as your previous summary."
+      )
       fix_reply = (
           await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
       )
@@ -2232,26 +2500,25 @@ async def _solve(session):
         WRAP_UP_SEC
     ):
       break
-    work.append({
-        "role": "user",
-        "content": (
-            "A reviewer checked your files and found these"
-            f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
-            " summary."
-        ),
-    })
+    to_work(
+        "A reviewer checked your files and found these"
+        f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
+        " summary."
+    )
     summary = (
         await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
     )
     await run_gate()
     await run_register_gate()
+    await run_register_watch()
   if total is not None and time_for(WRAP_UP_SEC):
-    work.append({"role": "user", "content": FINALIZE})
+    to_work(FINALIZE)
     finalize = await agent(
         session, work, TOOLS, WRAP_UP_SEC, final=True, budget_share=0.9
     )
     await session.log(f"finalize: {finalize[:500]}")
     summary = finalize or summary
+  await run_register_watch()
   return summary or session.final_message
 
 
