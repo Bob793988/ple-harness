@@ -250,7 +250,8 @@ def harness_checks():
       "search: round=1 problem=p1 mode=exhaustive evals=42 feasible=True"
       " current=0.8 best=0.99 gap=19.2%" in line for line in session.logs))
   check("search: timeout 300", all(
-      t == 300 for c, t in zip(session.exec_commands, session.exec_timeouts)
+      t == (60 if "search_runner.py value" in c else 300)
+      for c, t in zip(session.exec_commands, session.exec_timeouts)
       if "search_runner.py" in c))
   check("search: name shell-quoted", any(
       "search_runner.py run p1 260" in c for c in session.exec_commands))

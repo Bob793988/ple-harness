@@ -1290,7 +1290,6 @@ async def _solve(session):
   search_rounds = 0
   search_messages = 0
   search_requested = False
-  search_results = {}
   objective_conflict = False
 
   async def extra_sweep() -> None:
@@ -1574,10 +1573,6 @@ async def _solve(session):
         entries = await sweep_search()
         for entry in entries:
           await log_search(entry)
-        search_results.update({
-            entry["name"]: entry["result"]
-            for entry in entries if entry.get("result") is not None
-        })
         done = all(
             (result := entry.get("result")) is not None
             and result.get("feasible")
@@ -2416,6 +2411,48 @@ async def _solve(session):
           if isinstance(anchor, dict) and anchor.get("id") is not None
       ]
       objective_anchors = []
+
+      async def fresh_objective(problem):
+        """The evaluator's objective for the problem's current design.
+
+        Runs `search_runner.py value` instead of reusing the last sweep's
+        number: run_gate and its margin round can change the design and
+        space.json after the sweep, and a new design must never be
+        compared with a stale value.
+
+        Args:
+          problem: One problem dict from /tmp/ple/space.json.
+
+        Returns:
+          The current objective as a float, or None (logged) when the
+          runner fails.
+        """
+        name = str(problem.get("name"))
+        try:
+          out = await session.exec(
+              f"timeout 60 python3 {LEDGER_DIR}/search_runner.py value"
+              f" {shlex.quote(name)}",
+              timeout_sec=60,
+          )
+          text = str(out.get("output", ""))
+          mark = text.rfind("SEARCH_VALUE=")
+          if mark == -1:
+            raise RuntimeError("no SEARCH_VALUE line")
+          parsed = json.loads(
+              text[mark + len("SEARCH_VALUE=") :].splitlines()[0]
+          )
+          value = (
+              parsed.get("objective") if isinstance(parsed, dict) else None
+          )
+          if not isinstance(value, (int, float)):
+            raise RuntimeError("no numeric objective")
+          return float(value)
+        except Exception as exc:  # pylint: disable=broad-except
+          await session.log(
+              f"anchors: value failed: {name}: {str(exc)[:80]}"
+          )
+          return None
+
       try:
         space = json.loads(
             (await session.read_file(f"{LEDGER_DIR}/space.json")).decode(
@@ -2430,20 +2467,13 @@ async def _solve(session):
           if not isinstance(problem, dict):
             continue
           current = problem.get("current")
-          result = search_results.get(str(problem.get("name")))
-          value = (
-              result.get("current_objective")
-              if isinstance(result, dict) else None
-          )
           if not isinstance(current, dict) or not current:
             continue
-          if not isinstance(value, (int, float)):
+          value = await fresh_objective(problem)
+          if value is None:
             continue
           objective_anchors.append({
-              "id": (
-                  "objective of design "
-                  + json.dumps(current, sort_keys=True)
-              ),
+              "id": f"OBJ{len(objective_anchors) + 1}",
               "name": (
                   "objective of the delivered design:"
                   f" {problem.get('name')}"
@@ -2451,7 +2481,7 @@ async def _solve(session):
               "units": problem.get("units", ""),
               "goal": problem.get("goal", ""),
               "design": current,
-              "value": float(value),
+              "value": value,
           })
       except Exception:  # pylint: disable=broad-except
         objective_anchors = []
@@ -2525,9 +2555,12 @@ async def _solve(session):
       objective_conflict = bool(objective_anchors) and any(
           anchor in objective_anchors for anchor in conflicts
       )
+      unanswered = len({
+          anchor_key(entry["id"]) for entry in ask if entry.get("id") is not None
+      } - set(by_id))
       await session.log(
           f"anchors: n={len(checks)} conflicts={len(conflicts)}"
-          f" obj={len(objective_anchors)}"
+          f" obj={len(objective_anchors)} unanswered={unanswered}"
       )
       if not conflicts or not time_for(until(CHECK_SHARE / 2)):
         return False

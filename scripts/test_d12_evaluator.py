@@ -17,20 +17,25 @@
 1. Dead variables: search_runner.py, run for real on files in a temp
    PLE_DIR, lists the variables evaluate.py ignores as `inert` (an
    evaluator that reads 4 of 5 variables -> the fifth is inert; a correct
-   one -> none). The harness names them in the fix message, logs
-   inert=N, and a sweep with inert variables is not done - while the
-   2-message limit still applies,
-2. blind objective check: the harness anchors "objective of design
-   {current}" per problem in space.json (at most 3), the blind prompt
-   carries the design values and the goal but never the objective value,
-   a 2.4x-wrong objective is one conflict through the arbiter path, a
-   correct one is no message, and after the fix the search runs once
-   more (outside the sweep limit) before the gate re-runs,
+   one -> none), and `value` evaluates only the "current" design and
+   prints its SEARCH_VALUE. The harness names inert variables in the fix
+   message, logs inert=N, and a sweep with inert variables is not done -
+   while the 2-message limit still applies,
+2. blind objective check: the harness anchors "OBJ1"/"OBJ2"/"OBJ3" per
+   problem in space.json (at most 3, short ids so identical designs
+   cannot collide and models cannot misquote a JSON blob), the blind
+   prompt carries the design values and the goal but never the objective
+   value, an unanswered asked id is logged, a 2.4x-wrong objective is one
+   conflict through the arbiter path on the right problem, a correct one
+   is no message, the anchor value comes from a fresh `value` call (not
+   the last sweep, which a later run_gate can stale out), and after the
+   fix the search runs once more (outside the sweep limit) before the
+   gate re-runs,
 3. current_register follows the latest clause scan, so the register copy
    reads the repackaged deliverable, not the first scan's path.
 
-Each case fails on main and passes after the fix. The runner case is a
-real subprocess call over real files; the harness cases use fake
+Each case fails on main and passes after the fix. The runner cases are
+real subprocess calls over real files; the harness cases use fake
 sessions and a stubbed agent loop.
 """
 
@@ -155,6 +160,14 @@ EVAL_CORRECT = (
 )
 
 
+EVAL_OVER = (
+    "def evaluate(problem, x):\n"
+    "    return {\"feasible\": True,\n"
+    "            \"objective\": x[\"x1\"],\n"
+    "            \"ratios\": {\"r1\": 1.5}}\n"
+)
+
+
 class Canned:
   """Sequential canned outputs; the last one repeats."""
 
@@ -173,7 +186,7 @@ class Session:
 
   def __init__(self, instruction=SEARCH_TASK, space=SPACE1,
                list_outputs=(LIST1,), run_outputs=(), clause_outputs=(),
-               uncovered=None):
+               uncovered=None, value_objectives=None):
     self.instruction = instruction
     self.workdir = "/task"
     self.final_message = ""
@@ -182,8 +195,10 @@ class Session:
     self.run_outputs = Canned(list(run_outputs) or [search_result()])
     self.clause_outputs = Canned(list(clause_outputs))
     self.uncovered = uncovered
+    self.value_objectives = dict(value_objectives or {})
     self.list_execs = 0
     self.run_execs = 0
+    self.value_execs = 0
     self.exec_commands = []
     self.copied = []
     self.written = {}
@@ -216,6 +231,16 @@ class Session:
     if "search_runner.py list" in command:
       self.list_execs += 1
       return {"exit_code": 1, "output": self.list_outputs.next()}
+    if "search_runner.py value" in command:
+      self.value_execs += 1
+      argv = shlex.split(command)
+      name = argv[-1]
+      value = self.value_objectives.get(name)
+      if value is None:
+        return {"exit_code": 1, "output": "SEARCH_ERROR=ValueError: broken"}
+      return {"exit_code": 0, "output": "SEARCH_VALUE=" + json.dumps(
+          {"problem": name, "feasible": True, "objective": value,
+           "failing": []})}
     if "search_runner.py run" in command:
       self.run_execs += 1
       return {"exit_code": 0, "output": self.run_outputs.next()}
@@ -244,9 +269,11 @@ class Session:
 class Stub:
   """Fake `agent`: replies per conversation kind, records everything."""
 
-  def __init__(self, blind_values=None, decider_reply=DECIDER_ROW):
+  def __init__(self, blind_values=None, decider_reply=DECIDER_ROW,
+               drop_ids=()):
     self.blind_values = dict(blind_values or {})
     self.decider_reply = decider_reply
+    self.drop_ids = set(drop_ids)
     self.calls = []
     self.blind_prompts = []
     self.arbiter_prompts = []
@@ -263,6 +290,8 @@ class Stub:
       out = []
       for entry in ask:
         if not isinstance(entry, dict) or "design" not in entry:
+          continue
+        if entry.get("id") in self.drop_ids:
           continue
         problem = str(entry.get("name", "")).rsplit(": ", 1)[-1]
         value = self.blind_values.get(problem, 1.0)
@@ -338,8 +367,25 @@ def run_runner(base, evaluate_text, seconds="15"):
   )
 
 
+def run_value(base, evaluate_text):
+  base = pathlib.Path(base)
+  (base / "space.json").write_text(json.dumps(SPACE5), encoding="utf-8")
+  (base / "evaluate.py").write_text(evaluate_text, encoding="utf-8")
+  proc = subprocess.run(
+      [sys.executable, str(ROOT / "search_runner.py"), "value", "p1"],
+      capture_output=True, text=True,
+      env={**os.environ, "PLE_DIR": str(base)}, timeout=60,
+  )
+  mark = proc.stdout.rfind("SEARCH_VALUE=")
+  if mark == -1:
+    return None
+  return json.loads(
+      proc.stdout[mark + len("SEARCH_VALUE=") :].splitlines()[0]
+  )
+
+
 def case_1():
-  """Fix 1: the runner lists the variables evaluate.py ignores."""
+  """Fix 1: the runner lists inert variables and evaluates `value`."""
   base = pathlib.Path(tempfile.mkdtemp(prefix="ple_d12_"))
   try:
     result = run_runner(base, EVAL_IGNORES_TWO)
@@ -348,6 +394,15 @@ def case_1():
     result = run_runner(base, EVAL_CORRECT)
     check("1: a correct evaluator has no inert variables",
           result.get("inert") == [])
+    value = run_value(base, EVAL_CORRECT)
+    check("1: value mode evaluates only the current design",
+          value is not None and value["problem"] == "p1"
+          and value["objective"] == 9.0 and value["feasible"] is True
+          and value["failing"] == [])
+    value = run_value(base, EVAL_OVER)
+    check("1: value mode reports the failing limits",
+          value is not None and value["feasible"] is False
+          and value["failing"] == ["r1"])
   finally:
     shutil.rmtree(base, ignore_errors=True)
 
@@ -359,7 +414,8 @@ def case_2():
       run_outputs=[
           search_result(objective=240.0, current_objective=240.0),
           search_result(objective=100.0, current_objective=100.0),
-      ])
+      ],
+      value_objectives={"p1": 240.0})
   stub = Stub(blind_values={"p1": 100.0})
   run_case(session, stub, CLAUSES="0", REGISTER="0")
   check("2: the blind prompt exists", len(stub.blind_prompts) == 1)
@@ -368,6 +424,8 @@ def case_2():
   check("2: the blind prompt carries the design and the goal",
         stub.blind_prompts and '"design"' in stub.blind_prompts[0]
         and '"goal"' in stub.blind_prompts[0])
+  check("2: the anchor value comes from a fresh value call",
+        session.value_execs == 1)
   check("2: one objective anchor is one conflict", any(
       "anchors: n=1 conflicts=1 obj=1" in line for line in session.logs))
   check("2: the arbiter sees both values and the component",
@@ -385,7 +443,8 @@ def case_2():
 
   session = Session(
       list_outputs=(LIST1,),
-      run_outputs=[search_result(objective=240.0, current_objective=240.0)])
+      run_outputs=[search_result(objective=240.0, current_objective=240.0)],
+      value_objectives={"p1": 240.0})
   stub = Stub(blind_values={"p1": 240.0})
   run_case(session, stub, CLAUSES="0", REGISTER="0")
   check("2b: a correct objective is no conflict", any(
@@ -400,13 +459,73 @@ def case_2():
       run_outputs=[
           search_result(name=f"p{i}", objective=100.0 * i,
                         current_objective=100.0 * i) for i in range(1, 5)
-      ])
+      ],
+      value_objectives={"p1": 100.0, "p2": 200.0, "p3": 300.0, "p4": 400.0})
   stub = Stub(blind_values={"p1": 100.0, "p2": 200.0, "p3": 300.0})
   run_case(session, stub, CLAUSES="0", REGISTER="0")
   check("2c: at most 3 problems get an objective anchor", any(
       "anchors: n=3 conflicts=0 obj=3" in line for line in session.logs))
   check("2c: the blind prompt has 3 design entries",
         stub.blind_prompts and stub.blind_prompts[0].count('"design"') == 3)
+
+  identical = {"problems": [
+      {"name": "p1", "goal": "min", "units": "USD",
+       "variables": [{"name": "a", "options": [1, 2, 3]}],
+       "current": {"a": 1}},
+      {"name": "p2", "goal": "min", "units": "USD",
+       "variables": [{"name": "a", "options": [1, 2, 3]}],
+       "current": {"a": 1}},
+  ]}
+  session = Session(
+      space=identical, list_outputs=('SEARCH_PROBLEMS=["p1", "p2"]',),
+      run_outputs=[
+          search_result(name="p1", objective=100.0, current_objective=100.0),
+          search_result(name="p2", objective=240.0, current_objective=240.0),
+      ],
+      value_objectives={"p1": 100.0, "p2": 240.0})
+  stub = Stub(blind_values={"p1": 100.0, "p2": 100.0})
+  run_case(session, stub, CLAUSES="0", REGISTER="0")
+  check("2d: identical designs get distinct short ids", any(
+      "anchors: n=2 conflicts=1 obj=2" in line for line in session.logs))
+  check("2d: the blind prompt asks OBJ1 and OBJ2",
+        stub.blind_prompts and '"OBJ1"' in stub.blind_prompts[0]
+        and '"OBJ2"' in stub.blind_prompts[0])
+  check("2d: the conflict is on the 2.4x-wrong problem",
+        len(stub.arbiter_prompts) == 1
+        and ": p2" in stub.arbiter_prompts[0]
+        and "240" in stub.arbiter_prompts[0]
+        and ": p1" not in stub.arbiter_prompts[0])
+
+  session = Session(
+      list_outputs=(LIST1,),
+      run_outputs=[search_result(objective=240.0, current_objective=240.0)],
+      value_objectives={"p1": 100.0})
+  stub = Stub(blind_values={"p1": 100.0})
+  run_case(session, stub, CLAUSES="0", REGISTER="0")
+  check("2e: the anchor carries the fresh value, not the stale sweep's",
+        any("anchors: n=1 conflicts=0 obj=1" in line
+            for line in session.logs))
+  check("2e: no arbiter and no re-search on the fresh value",
+        not stub.arbiter_prompts and session.run_execs == 1)
+
+  session = Session(
+      list_outputs=(LIST1,),
+      run_outputs=[search_result(objective=240.0, current_objective=240.0)],
+      value_objectives={})
+  stub = Stub()
+  run_case(session, stub, CLAUSES="0", REGISTER="0")
+  check("2f: a failed value call skips the anchor and is logged",
+        not stub.blind_prompts and any(
+            "anchors: value failed: p1" in line for line in session.logs))
+
+  session = Session(
+      list_outputs=(LIST1,),
+      run_outputs=[search_result(objective=240.0, current_objective=240.0)],
+      value_objectives={"p1": 240.0})
+  stub = Stub(blind_values={"p1": 240.0}, drop_ids={"OBJ1"})
+  run_case(session, stub, CLAUSES="0", REGISTER="0")
+  check("2g: an unanswered asked id is counted and logged", any(
+      "unanswered=1" in line for line in session.logs))
 
 
 def case_3():

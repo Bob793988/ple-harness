@@ -313,6 +313,35 @@ def run(p, seconds):
   return result
 
 
+def value(p):
+  """The evaluator's objective for the problem's current design (D12).
+
+  Evaluates only the "current" design, so the harness can anchor a fresh
+  number after run_gate changed the design and space.json following the
+  last sweep.
+
+  Args:
+    p: The problem dict.
+
+  Returns:
+    {"problem", "feasible", "objective", "failing"} for the current design.
+
+  Raises:
+    ValueError: The problem has no current design or the evaluation fails.
+  """
+  check(p)
+  current = p.get("current")
+  if not isinstance(current, dict) or not current:
+    raise ValueError(f"problem {p.get('name')} has no current design")
+  feasible, val, ratios, error = probe((p["name"], p["goal"], dict(current)))
+  if error or val is None:
+    raise ValueError(error or "no objective")
+  over = sorted(k for k, v in ratios.items() if v > 1 + 1e-9)
+  failing = over or ([] if feasible else ["infeasible (no ratio over 1)"])
+  return {"problem": p["name"], "feasible": bool(feasible) and not over,
+          "objective": val, "failing": failing}
+
+
 def main():
   try:
     problems = json.load(open(os.path.join(BASE, "space.json"), encoding="utf-8"))["problems"]
@@ -323,6 +352,9 @@ def main():
       return
     load()
     p = next(p for p in problems if str(p["name"]) == sys.argv[2])
+    if sys.argv[1] == "value":
+      print("SEARCH_VALUE=" + json.dumps(value(p)))
+      return
     print("SEARCH_RESULT=" + json.dumps(run(p, float(sys.argv[3]))))
   except Exception as exc:
     print("SEARCH_ERROR=" + f"{type(exc).__name__}: {exc}"[:400])
