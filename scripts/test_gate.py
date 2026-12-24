@@ -102,7 +102,7 @@ class AgentStub:
   def __init__(self):
     self.calls = []
 
-  async def __call__(self, session, messages, tools, until, final=False):
+  async def __call__(self, session, messages, tools, until, final=False, budget_share=0.7):
     self.calls.append(list(messages))
     return "summary"
 

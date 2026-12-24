@@ -276,14 +276,14 @@ def decider_rows(entries):
 
 
 ALL_ROW = decider_rows([
-    {"n": "2.1", "verdict": "row", "requirement": "wind speed",
+    {"n": 1, "verdict": "row", "requirement": "wind speed",
      "value": "40", "units": "m/s", "items": "tower"},
-    {"n": "2.2", "verdict": "row", "requirement": "load factor",
+    {"n": 2, "verdict": "row", "requirement": "load factor",
      "value": "1200", "units": "kN", "items": "tower"},
 ])
 ALL_NONE = decider_rows([
-    {"n": "2.1", "verdict": "none", "reason": "scope statement"},
-    {"n": "2.2", "verdict": "none", "reason": "background"},
+    {"n": 1, "verdict": "none", "reason": "scope statement"},
+    {"n": 2, "verdict": "none", "reason": "background"},
 ])
 
 
@@ -364,7 +364,7 @@ class AgentStub:
     self.other_reply = other_reply
     self.calls = []
 
-  async def __call__(self, session, messages, tools, until, final=False):
+  async def __call__(self, session, messages, tools, until, final=False, budget_share=0.7):
     self.calls.append(list(messages))
     texts = [str(m.get("content", "")) for m in messages]
     if any(DECIDER_MARKER in t for t in texts):
@@ -475,7 +475,7 @@ def harness_checks():
   # missing n re-asked once, only for the missing ones; still missing ->
   # needs_check
   partial = decider_rows([
-      {"n": "2.1", "verdict": "row", "requirement": "wind speed",
+      {"n": 1, "verdict": "row", "requirement": "wind speed",
        "value": "40", "units": "m/s", "items": "tower"}])
   harness, session, stub, summary = run_case(
       [MISSING, FULL], _stub={"decider_reply": partial})
@@ -494,8 +494,8 @@ def harness_checks():
             {"document": "spec.md", "clause": "2.2",
              "text": "The deflection limit is 0.55 of the span."}]
   bad_value = decider_rows([
-      {"n": "2.1", "verdict": "none", "reason": "scope"},
-      {"n": "2.2", "verdict": "row", "requirement": "limit",
+      {"n": 1, "verdict": "none", "reason": "scope"},
+      {"n": 2, "verdict": "row", "requirement": "limit",
        "value": "0.5", "units": "-", "items": "x"}])
   harness, session, stub, summary = run_case(
       [MISSING, FULL], uncovered=zero55,
@@ -507,9 +507,9 @@ def harness_checks():
   harness, session, stub, summary = run_case(
       [MISSING, FULL],
       _stub={"decider_reply": decider_rows([
-          {"n": "2.1", "verdict": "row", "requirement": "wind",
+          {"n": 1, "verdict": "row", "requirement": "wind",
            "value": "40", "units": "m/s", "items": "x"},
-          {"n": "2.2", "verdict": "row", "requirement": "load",
+          {"n": 2, "verdict": "row", "requirement": "load",
            "value": "1,200", "units": "kN", "items": "x"}])})
   rows = json.loads(session.written["/tmp/ple/register_rows.json"])
   check("numbers: 1,200 accepted verbatim",

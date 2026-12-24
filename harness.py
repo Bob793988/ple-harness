@@ -251,7 +251,7 @@ REGISTER_FIX = """The requirements register does not yet account for every gover
 # free-form repair. READ_ONLY decider conversations classify every uncovered
 # clause; harness code validates the verdicts; one TOOLS conversation merges
 # the accepted rows and checks the rest.
-DECIDER = """You decide which clauses a requirements register must cover. You get the task, the format example from the current register, and numbered clauses with their text. For each clause number decide whether the clause sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format that the register must cover; "none" is a normal answer for scope, background and descriptive clauses. Reply with ONLY a JSON list, one object per clause number, either {"n": <clause number exactly as given>, "verdict": "row", "requirement": "<what it demands>", "value": "<the numbers printed in the clause>", "units": "<units, or empty>", "items": "<deliverables or parts it applies to>"} or {"n": <clause number exactly as given>, "verdict": "none", "reason": "<why it binds nothing>"}. "value" may contain only numbers printed in the clause itself; never invent, convert or round a number. Do not create or change any file."""
+DECIDER = """You decide which clauses a requirements register must cover. You get the task, the format example from the current register, and clauses listed as "n. document | clause | text" where n is an integer. For each listed clause decide whether the clause sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format that the register must cover; "none" is a normal answer for scope, background and descriptive clauses. Reply with ONLY a JSON list, one object per listed n, either {"n": <the integer n from the list>, "verdict": "row", "requirement": "<what it demands>", "value": "<the numbers printed in the clause>", "units": "<units, or empty>", "items": "<deliverables or parts it applies to>"} or {"n": <the integer n from the list>, "verdict": "none", "reason": "<why it binds nothing>"}. "value" may contain only numbers printed in the clause itself; never invent, convert or round a number. Do not create or change any file."""
 
 CLAUSE_MERGE = """The requirements register must cover every requirement below. Keep every existing correct row; never invent a clause and never pad; one document per row, at most three clauses, the clause number exactly as the document prints it, and only numbers that the clause itself states. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
 
@@ -646,18 +646,23 @@ def anchor_key(value):
 
 
 # /tmp/ple holds the engineer's ledger and anchors; an output folder holds
-# delivered files. The blind re-derivation must see neither.
-FORBIDDEN_PATH = re.compile(r"/tmp/ple|(^|/)output(/|$)", re.I)
+# delivered files. The blind re-derivation must see neither: a command or
+# path touches one when it names /tmp/ple, an output path segment, or the
+# quoted name alone; words like check_output or capture_output stay allowed.
+FORBIDDEN_PATH = re.compile(
+    r"/tmp/ple|(?<![\w.-])output/|/output(?![\w.-])|['\"]output['\"]", re.I
+)
 
 
 class BlindSession:
   """Session wrapper that hides the engineer's files from the blind role.
 
-  Delegates everything to the wrapped session except `exec` and `read_file`,
-  which refuse any command or path touching /tmp/ple or an output folder by
-  raising: `run_tool` turns the raise into an error string for the model.
-  Any refused call marks the session dirty, and the harness then discards
-  the whole blind reply.
+  Delegates everything to the wrapped session - attribute writes included,
+  so token accounting lands on the real session - except `exec` and
+  `read_file`, which refuse any command or path touching /tmp/ple or an
+  output folder by raising: `run_tool` turns the raise into an error string
+  for the model. A refused call leaks nothing, so the reply still counts;
+  the harness logs how many calls were refused.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -665,10 +670,16 @@ class BlindSession:
 
   def __init__(self, session):
     self._session = session
-    self.clean = True
+    self.refused = 0
 
   def __getattr__(self, name):
     return getattr(self._session, name)
+
+  def __setattr__(self, name, value):
+    if name in ("_session", "refused"):
+      super().__setattr__(name, value)
+      return
+    setattr(self._session, name, value)
 
   def _guard(self, arg):
     """Refuses a command or path that touches a forbidden location.
@@ -680,7 +691,7 @@ class BlindSession:
       ValueError: The argument names /tmp/ple or an output folder.
     """
     if FORBIDDEN_PATH.search(str(arg)):
-      self.clean = False
+      self.refused += 1
       raise ValueError(f"forbidden path: {arg}")
 
   async def exec(self, command, timeout_sec=None):
@@ -941,12 +952,14 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, final=False):
+async def agent(session, messages, tools, until, final=False, budget_share=0.7):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
   remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
+  `session.final_message` with each non-empty response. The step also wraps
+  up once `session.token_used` reaches `budget_share` of `TOKEN_BUDGET`,
+  whether or not the step is final, so a runaway worker is stopped too.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -955,6 +968,7 @@ async def agent(session, messages, tools, until, final=False):
     until: Remaining task time threshold (in seconds) at which this step wraps
       up.
     final: Whether to record responses in `session.final_message`.
+    budget_share: Fraction of `TOKEN_BUDGET` at which this step wraps up.
 
   Returns:
     The final text response produced by this agent step.
@@ -964,9 +978,7 @@ async def agent(session, messages, tools, until, final=False):
   while True:
     left = session.time_left()  # None when the task has no time limit
     used = getattr(session, "token_used", 0)
-    over_budget = (
-        not final and TOKEN_BUDGET > 0 and used >= 0.7 * TOKEN_BUDGET
-    )
+    over_budget = TOKEN_BUDGET > 0 and used >= budget_share * TOKEN_BUDGET
     if over_budget and not getattr(session, "budget_logged", False):
       session.budget_logged = True
       await session.log(
@@ -1189,6 +1201,7 @@ async def _solve(session):
   clause_rounds = 0
   search_rounds = 0
   search_messages = 0
+  search_requested = False
 
   async def sweep_search():
     """Runs one search sweep: `list`, then every problem (max 6).
@@ -1319,12 +1332,30 @@ async def _solve(session):
           result.get("current_feasible") is not True
           or not isinstance(result.get("current_objective"), (int, float))
       ):
-        parts.append(
-            f"## Problem {name}\nThe evaluator and the deliverables disagree:"
-            " for the delivered design the evaluator gives"
-            f" {result.get('current_objective')!r}. Find which one is wrong"
-            " and make them agree."
-        )
+        if result.get("feasible") and isinstance(
+            result.get("objective"), (int, float)
+        ):
+          broken = ", ".join(
+              str(limit) for limit in (result.get("current_failing") or [])
+          )
+          parts.append(
+              f"## Problem {name}\nThe evaluator marks the delivered design"
+              " infeasible"
+              + (f": it breaks {broken}" if broken else "")
+              + ", while a feasible better design exists: x ="
+              f" {json.dumps(result.get('x'))} with objective"
+              f" {result['objective']:g}. Either rebuild the deliverables on"
+              " the best design, or fix the evaluator if it is wrong about"
+              ' the delivered design, and update "current" in'
+              " /tmp/ple/space.json."
+          )
+        else:
+          parts.append(
+              f"## Problem {name}\nThe evaluator and the deliverables"
+              " disagree: for the delivered design the evaluator gives"
+              f" {result.get('current_objective')!r}. Find which one is"
+              " wrong and make them agree."
+          )
       elif gap is not None and gap > 0.5:
         parts.append(
             f"## Problem {name}\nA better design exists: the delivered design"
@@ -1346,17 +1377,17 @@ async def _solve(session):
 
     The worker writes /tmp/ple/evaluate.py and /tmp/ple/space.json; harness
     code runs search_runner.py over them, so the objective is optimized by
-    search, not by hand-picked values. At most 3 sweeps and 2 messages to
-    `work` in total, the initial file request included. Every sweep and
-    message is time-guarded so finalising is never blocked; a remaining gap
-    is visible in the last sweep's log lines. Any exception is logged,
-    never raised, and a search reply never replaces `summary` under 200
-    characters.
+    search, not by hand-picked values. At most 3 sweeps, one initial file
+    request and 2 fix messages to `work`. Every sweep and message is
+    time-guarded so finalising is never blocked; a remaining gap is visible
+    in the last sweep's log lines. Any exception is logged, never raised,
+    and a search reply never replaces `summary` under 200 characters.
 
     Args:
-      None. Mutates `summary`, `search_rounds`, `search_messages`.
+      None. Mutates `summary`, `search_rounds`, `search_messages`,
+      `search_requested`.
     """
-    nonlocal summary, search_rounds, search_messages
+    nonlocal summary, search_rounds, search_messages, search_requested
     if not SEARCH or not SEARCH_RUNNER:
       return
     try:
@@ -1365,9 +1396,9 @@ async def _solve(session):
       except Exception:  # pylint: disable=broad-except
         if not SEARCH_KEYWORD.search(task):
           return
-        if search_messages >= 2 or not time_for(until(CHECK_SHARE / 2)):
+        if search_requested or not time_for(until(CHECK_SHARE / 2)):
           return
-        search_messages += 1
+        search_requested = True
         work.append({"role": "user", "content": SEARCH_REQUEST})
         reply = await agent(
             session, work, TOOLS, until(CHECK_SHARE / 2), final=True
@@ -1510,8 +1541,9 @@ async def _solve(session):
     An "analysis" row whose ratio is in (MARGIN, 1] passed the hard gate but
     uses less margin than the re-analysis on unshown cases allows; the row
     is a response of the worker's own model, so the gate holds this check in
-    harness code. Runs once per run, never for "given" rows, and the
-    objective never gets a margin.
+    harness code. The check script's output rows carry no demand_source, so
+    the ledger is read and joined on id (string, stripped). Runs once per
+    run, never for "given" rows, and the objective never gets a margin.
 
     Args:
       parsed_rows: The ledger check's JSON rows from this pass.
@@ -1520,10 +1552,23 @@ async def _solve(session):
       None. Mutates `summary`, `margin_used` (nonlocal).
     """
     nonlocal summary, margin_used
+    sources = {}
+    try:
+      ledger = json.loads(
+          (await session.read_file(f"{LEDGER_DIR}/ledger.json")).decode(
+              "utf-8", "replace"
+          )
+      )
+      if isinstance(ledger, list):
+        for row in ledger:
+          if isinstance(row, dict) and row.get("id") is not None:
+            sources[str(row["id"]).strip()] = row.get("demand_source")
+    except Exception:  # pylint: disable=broad-except
+      sources = {}
     over = [
         row for row in parsed_rows
         if isinstance(row, dict)
-        and row.get("demand_source") == "analysis"
+        and sources.get(str(row.get("id", "")).strip()) == "analysis"
         and isinstance(row.get("ratio"), (int, float))
         and MARGIN < row["ratio"] <= 1
     ]
@@ -1627,11 +1672,11 @@ async def _solve(session):
     return "\n".join(lines)
 
   def clause_batch_message(batch, example):
-    """Builds one decider message: task, format example, clauses with text."""
+    """Builds one decider message: task, format example, numbered clauses."""
     lines = "\n".join(
-        f"- {row.get('document', '?')} | {row.get('clause', '?')} |"
-        f" {row.get('text', '')}"
-        for row in batch
+        f"- {number}. {row.get('document', '?')} |"
+        f" {row.get('clause', '?')} | {row.get('text', '')}"
+        for number, row in enumerate(batch, 1)
     )
     return (
         f"## Task\n{task}\n\n## Format example (first rows of the current"
@@ -1680,13 +1725,16 @@ async def _solve(session):
           READ_ONLY,
           until(CHECK_SHARE / 2),
       )
-      by_key = {}
+      by_n = {}
       for decision in parse_decisions(reply):
         if isinstance(decision, dict) and "n" in decision:
-          by_key.setdefault(clause_key(decision["n"]), decision)
+          try:
+            number = int(str(decision["n"]).strip())
+          except ValueError:
+            continue
+          by_n.setdefault(number, decision)
       missing = [
-          row for row in batch
-          if clause_key(row.get("clause")) not in by_key
+          row for number, row in enumerate(batch, 1) if number not in by_n
       ]
       if missing and time_for(until(CHECK_SHARE / 2)) and budget_ok():
         again = await agent(
@@ -1699,9 +1747,13 @@ async def _solve(session):
         )
         for decision in parse_decisions(again):
           if isinstance(decision, dict) and "n" in decision:
-            by_key.setdefault(clause_key(decision["n"]), decision)
-      for row in batch:
-        decision = by_key.get(clause_key(row.get("clause")))
+            try:
+              number = int(str(decision["n"]).strip())
+            except ValueError:
+              continue
+            by_n.setdefault(number, decision)
+      for number, row in enumerate(batch, 1):
+        decision = by_n.get(number)
         if decision is None:
           needs_check.append(row)
           continue
@@ -1972,40 +2024,44 @@ async def _solve(session):
 
   await run_search()
 
-  async def run_anchors() -> None:
+  async def run_anchors() -> bool:
     """Cross-checks the worker's analysis quantities blind.
 
     Reads /tmp/ple/anchors.json (the worker writes it when the ledger has
     "analysis" rows). A fresh READ_ONLY conversation re-derives each
     quantity from the task's source documents without ever seeing the
     value or basis, through a `BlindSession` that refuses /tmp/ple and any
-    output folder; a reply the blind role touched either with is discarded.
-    A relative difference above ANCHOR_TOLERANCE percent (of the larger
-    magnitude) is a conflict. All conflicts go to ONE arbiter conversation,
-    whose verdict is sent ONCE to the worker: fix per the named wrong
-    assumption, and design for the higher demand where the arbiter leaves
-    the conflict UNRESOLVED. One round, never raises: a failure costs the
-    log line only.
+    output folder; a refused call leaks nothing, so the reply still counts
+    and the number of refusals is logged. A relative difference above
+    ANCHOR_TOLERANCE percent (of the larger magnitude) is a conflict. All
+    conflicts go to ONE arbiter conversation, whose verdict is sent ONCE to
+    the worker: fix per the named wrong assumption, and design for the
+    higher demand where the arbiter leaves the conflict UNRESOLVED. One
+    round, never raises: a failure costs the log line only.
 
     Args:
       None. Mutates `summary` (nonlocal).
+
+    Returns:
+      Whether a finding was sent to the worker conversation (the caller
+      re-runs the gate after it).
     """
     nonlocal summary
     if not ANCHORS or not LEDGER:
-      return
+      return False
     try:
       try:
         raw = (await session.read_file("/tmp/ple/anchors.json")).decode(
             "utf-8", "replace"
         )
       except Exception:  # pylint: disable=broad-except
-        return
+        return False
       try:
         anchors = json.loads(raw)
       except ValueError:
-        return
+        return False
       if not isinstance(anchors, list):
-        return
+        return False
       ask = [
           {
               "id": anchor.get("id"),
@@ -2017,7 +2073,7 @@ async def _solve(session):
           if isinstance(anchor, dict) and anchor.get("id") is not None
       ]
       if not ask or not time_for(until(CHECK_SHARE / 2)):
-        return
+        return False
       wrapper = BlindSession(session)
       reply = await agent(
           wrapper,
@@ -2030,9 +2086,8 @@ async def _solve(session):
           READ_ONLY,
           until(CHECK_SHARE / 2),
       )
-      if not wrapper.clean:
-        await session.log("anchors: discarded (forbidden path read)")
-        return
+      if wrapper.refused:
+        await session.log(f"anchors: refused={wrapper.refused}")
       pos = reply.find("[")
       derived = None
       if pos != -1:
@@ -2042,7 +2097,7 @@ async def _solve(session):
           derived = None
       if not isinstance(derived, list):
         await session.log("anchors: derivations unparsable")
-        return
+        return False
       by_id = {}
       for item in derived:
         if isinstance(item, dict) and item.get("id") is not None:
@@ -2066,7 +2121,7 @@ async def _solve(session):
           conflicts.append(anchor)
       await session.log(f"anchors: n={len(anchors)} conflicts={len(conflicts)}")
       if not conflicts or not time_for(until(CHECK_SHARE / 2)):
-        return
+        return False
       verdict = await agent(
           session,
           conversation(
@@ -2092,7 +2147,8 @@ async def _solve(session):
       )
       verdict = (verdict or "").strip()
       if not verdict:
-        return
+        return False
+      await session.log(f"anchors: arbiter: {verdict[:300]}")
       work.append({
           "role": "user",
           "content": (
@@ -2116,11 +2172,14 @@ async def _solve(session):
       # or empty anchor-round reply must never overwrite a real summary
       if fix_reply and len(fix_reply) > 200:
         summary = fix_reply
+      return True
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"anchors: failed: {type(exc).__name__}")
+      return False
 
   await run_gate()
-  await run_anchors()
+  if await run_anchors():
+    await run_gate()
   await run_clause_gate()
   await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
@@ -2172,7 +2231,9 @@ async def _solve(session):
     await run_register_gate()
   if total is not None and time_for(WRAP_UP_SEC):
     work.append({"role": "user", "content": FINALIZE})
-    finalize = await agent(session, work, TOOLS, WRAP_UP_SEC, final=True)
+    finalize = await agent(
+        session, work, TOOLS, WRAP_UP_SEC, final=True, budget_share=0.9
+    )
     await session.log(f"finalize: {finalize[:500]}")
     summary = finalize or summary
   return summary or session.final_message

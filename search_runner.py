@@ -133,7 +133,7 @@ def run(p, seconds):
     if error:
       errors[error] = errors.get(error, 0) + 1
     if rank is not None:
-      scored.append((rank, value, x))
+      scored.append((rank, value, x, over))
 
   def batch(points, limit):
     """Evaluates new points in parallel until `limit` seconds are left."""
@@ -190,7 +190,7 @@ def run(p, seconds):
       while active and free and left() > 0:
         for k in sorted(active, key=lambda k: best[k][0]):
           scale, stall = active[k]
-          rank, _, x = best[k]
+          rank, _, x = best[k][:3]
           moves = [{**x, v["name"]: nudge(v, x[v["name"]], scale, rng)} for v in free]
           for _ in range(3 * len(free)):  # several at once, along a binding limit
             y = dict(x)
@@ -219,6 +219,7 @@ def run(p, seconds):
             "x": scored[0][2] if scored else None, "objective": scored[0][1] if scored else None,
             "current_feasible": current is not None and current[0][0] == 0,
             "current_objective": current[1] if current else None,
+            "current_failing": current[3] if current else [],
             "rejected_by": dict(sorted(rejected.items(), key=lambda k: -k[1])[:8]),
             "errors": dict(sorted(errors.items(), key=lambda k: -k[1])[:4])}
   with open(out, "w", encoding="utf-8") as f:

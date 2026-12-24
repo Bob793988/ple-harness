@@ -152,7 +152,7 @@ class AgentStub:
     self.ask_reply = ask_reply
     self.calls = []
 
-  async def __call__(self, session, messages, tools, until, final=False):
+  async def __call__(self, session, messages, tools, until, final=False, budget_share=0.7):
     self.calls.append(list(messages))
     texts = [str(m.get("content", "")) for m in messages]
     if any(ASK_MARKER in t for t in texts):

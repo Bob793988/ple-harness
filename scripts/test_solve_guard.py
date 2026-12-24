@@ -122,7 +122,7 @@ def main():
 
 def token_budget_checks():
   """D10-B: per-session token counting, wrap-up over budget, FINALIZE free."""
-  os.environ["TOKEN_BUDGET"] = "100"
+  os.environ["TOKEN_BUDGET"] = "1000"
   importlib.reload(harness)
   try:
     assert harness.RETRY_WAITS == (5, 15, 30, 60, 120, 300, 600, 900)
@@ -145,7 +145,8 @@ def token_budget_checks():
         self.calls = []
 
       async def create(self, **kwargs):
-        self.calls.append(kwargs)
+        # snapshot: the caller keeps mutating the shared messages list
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
         return Reply()
 
     completions = Completions()
@@ -158,35 +159,46 @@ def token_budget_checks():
     ]
 
     async def run():
-      # 1: under budget; 2: crosses 70% -> wrap-up; 3: final -> no wrap-up
+      # 1: under budget; 2: crosses 70% -> wrap-up; 3: final wraps too
+      # (D10 integration fix 3); 4: FINALIZE's 0.9 share still free
       await harness.agent(session, messages, harness.TOOLS, 60)
       await harness.agent(session, messages, harness.TOOLS, 60)
+      # a runaway worker's main step runs with final=True: it wraps up too
+      session.token_used = 700
+      await harness.agent(
+          session, messages, harness.TOOLS, 60, final=True)
       # a fresh list, like the real FINALIZE conversation
       final_messages = [
           {"role": "system", "content": "system prompt"},
           {"role": "user", "content": "task"},
       ]
       await harness.agent(
-          session, final_messages, harness.TOOLS, 60, final=True)
+          session, final_messages, harness.TOOLS, 60, final=True,
+          budget_share=0.9)
 
     asyncio.run(run())
     # three calls, prompt + completion each: 60 + 40 = 100 per call
-    assert session.token_used == 300, session.token_used
+    assert session.token_used == 900, session.token_used
     budgets = [
         line for line in session.logs if line.startswith("budget:")]
-    assert budgets == ["budget: tokens=100 share=1.00"], budgets
-    assert len(completions.calls) == 3, len(completions.calls)
+    assert budgets == ["budget: tokens=700 share=0.70"], budgets
+    assert len(completions.calls) == 4, len(completions.calls)
     second = completions.calls[1]
-    assert any(
+    assert not any(
         "Time is up for this step" in str(m.get("content", ""))
         for m in second["messages"]), second["messages"][-1]
-    assert second["tool_choice"] == "none", second["tool_choice"]
-    final = completions.calls[2]
+    assert second["tool_choice"] == "auto", second["tool_choice"]
+    third = completions.calls[2]
+    assert any(
+        "Time is up for this step" in str(m.get("content", ""))
+        for m in third["messages"]), third["messages"][-1]
+    assert third["tool_choice"] == "none", third["tool_choice"]
+    final = completions.calls[3]
     assert not any(
         "Time is up for this step" in str(m.get("content", ""))
         for m in final["messages"]), final["messages"][-1]
     assert final["tool_choice"] == "auto", final["tool_choice"]
-    print("token budget: 3/3 checks passed")
+    print("token budget: 4/4 checks passed")
   finally:
     os.environ.pop("TOKEN_BUDGET", None)
     importlib.reload(harness)

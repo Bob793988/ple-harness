@@ -19,7 +19,8 @@ Cases:
 2. the blind prompt never carries the anchor values or basis,
 3. blind values agree -> log, no arbiter, no worker message,
 4. a conflict -> exactly one arbiter call and one worker fix message,
-5. the blind role reads a forbidden path -> reply discarded, no arbiter,
+5. the blind role reads a forbidden path -> the reply still counts, the
+   refusal is logged,
 6. ANCHORS=0 -> nothing at all.
 
 Runs without real dependencies: `openai` is stubbed, the agent loop and the
@@ -106,7 +107,7 @@ class AnchorAgentStub:
     self.arbiter_reply = arbiter_reply
     self.calls = []
 
-  async def __call__(self, session, messages, tools, until, final=False):
+  async def __call__(self, session, messages, tools, until, final=False, budget_share=0.7):
     system = messages[0]["content"]
     if "cross-check an engineer's model" in system:
       self.calls.append(("blind", session, list(messages)))
@@ -183,8 +184,7 @@ def main():
 
   session, stub = run_case(ANCHORS_FILE, forbidden=True)
   assert stub.kinds("blind"), stub.calls
-  assert not stub.kinds("arbiter"), "a forbidden read must discard the reply"
-  assert any("anchors: discarded" in line for line in session.logs), (
+  assert any("anchors: refused=1" in line for line in session.logs), (
       session.logs)
 
   os.environ["ANCHORS"] = "1"
