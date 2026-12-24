@@ -121,6 +121,14 @@ except OSError:
 # (demand_source "analysis") must keep their ratio at or under MARGIN. The
 # gate enforces this in code after a pass; it never applies to the objective.
 MARGIN = float(os.environ.get("MARGIN", "0.85"))
+# Blind anchor check (D10-C): the worker records analysis quantities with
+# their basis in /tmp/ple/anchors.json; a fresh conversation re-derives them
+# without seeing the values, and harness code compares. ANCHORS=0 restores
+# the pre-D10-C behavior.
+ANCHORS = os.environ.get("ANCHORS", "1") == "1"
+# relative difference above this percent between the anchor and the blind
+# value is a conflict
+ANCHOR_TOLERANCE = 15.0
 # Harness-run design-space search (D10-A): the worker states the design
 # space and the evaluator; harness code runs search_runner.py over them, so
 # the objective is optimized by search, not by hand-picked values. The
@@ -214,7 +222,15 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
     + (SEARCH_WORKER if SEARCH else "")
     + (" If /tmp/ple/evaluate.py exists, the design-space evaluator, divide"
        " every \"analysis\" ratio in it by"
-       f" {MARGIN:g}; the objective never gets a margin." if SEARCH else ""))
+       f" {MARGIN:g}; the objective never gets a margin." if SEARCH else "")
+    + (" If the ledger has \"analysis\" rows, also write"
+       " /tmp/ple/anchors.json with 3 to 5 quantities that would expose a"
+       " wrong model: [{\"id\", \"name\", \"units\", \"case\", \"value\","
+       " \"basis\": [{\"factor\", \"clause\"}]}]. Give each a self-explanatory"
+       " name: the element, its location, the load case and the direction."
+       " Include the total applied"
+       " load for a case and the largest element demand. The harness will"
+       " re-derive these quantities independently." if ANCHORS else ""))
 
 VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
@@ -238,6 +254,10 @@ REGISTER_FIX = """The requirements register does not yet account for every gover
 DECIDER = """You decide which clauses a requirements register must cover. You get the task, the format example from the current register, and numbered clauses with their text. For each clause number decide whether the clause sets a requirement, a value, a method, an input to use, a tolerance, a reporting rule or a format that the register must cover; "none" is a normal answer for scope, background and descriptive clauses. Reply with ONLY a JSON list, one object per clause number, either {"n": <clause number exactly as given>, "verdict": "row", "requirement": "<what it demands>", "value": "<the numbers printed in the clause>", "units": "<units, or empty>", "items": "<deliverables or parts it applies to>"} or {"n": <clause number exactly as given>, "verdict": "none", "reason": "<why it binds nothing>"}. "value" may contain only numbers printed in the clause itself; never invent, convert or round a number. Do not create or change any file."""
 
 CLAUSE_MERGE = """The requirements register must cover every requirement below. Keep every existing correct row; never invent a clause and never pad; one document per row, at most three clauses, the clause number exactly as the document prints it, and only numbers that the clause itself states. Do not cite as authority any document that the status statements call superseded, cancelled or reference only. If the deliverable is an archive, rebuild it and reopen it to check. Finally compare the deliverables with every row you added and end your reply with a line "DESIGN_GAPS:" followed by one line for each requirement the current design does not meet, or "DESIGN_GAPS: none"."""
+
+ANCHOR_BLIND = """You cross-check an engineer's model by re-deriving analysis quantities independently. You get the task and a list of quantities (id, name, units, case) - never their values. For each id, derive the quantity by a SIMPLER independent method: global equilibrium, hand bounds, a direct sum of the applied loads from the source documents - not by re-running the engineer's model. Cite the document and clause for every factor and count you use. Compute with code, not by hand. Never read /tmp/ple or any output folder - those hold the engineer's files; use only the task's source documents. Do not create or change any file. Reply with ONLY a JSON list, one object per id: [{"id": <as given>, "value": <your derived number>, "units": "<units>", "method": "<the independent method, one line>", "basis": [{"factor": <number>, "clause": "<document plus clause>"}]}]."""
+
+ANCHOR_ARBITER = """You arbitrate a disagreement about analysis quantities. You get the engineer's values with their basis, and an independent re-derivation of the same quantities. For each conflicting id, decide which side used a wrong assumption, load case, factor or unit, and name it with its document and clause; if you cannot decide, reply UNRESOLVED for that id. Compute with code where needed. Never read /tmp/ple or any output folder. Do not create or change any file. Reply with a numbered list, one line per conflicting id: either "the wrong assumption is ..., per <document and clause>" or "UNRESOLVED"."""
 
 # Document sweep (D8), lead-tested: extracts limit-language lines from every
 # readable task document (text, PDF via pdftotext, docx, xlsx, dxf), ranks
@@ -613,21 +633,86 @@ def printed_numbers(text):
   return out
 
 
-def clause_key(value):
-  """Normalizes a clause identifier for matching a decider reply.
+def anchor_key(value):
+  """Normalizes an anchor id for matching across conversations.
 
   Args:
-    value: A clause label like 2.1, "2.1", "Table 4-2" or "Note 3".
+    value: An anchor id as written by either conversation.
 
   Returns:
-    A canonical string: numeric labels compare as floats, others
-    case-insensitively.
+    A lowercase key of the id's letters, digits and dots.
   """
-  text = str(value).strip()
-  try:
-    return f"{float(text):g}"
-  except ValueError:
-    return text.lower()
+  return re.sub(r"[^a-z0-9.]", "", str(value).lower())
+
+
+# /tmp/ple holds the engineer's ledger and anchors; an output folder holds
+# delivered files. The blind re-derivation must see neither.
+FORBIDDEN_PATH = re.compile(r"/tmp/ple|(^|/)output(/|$)", re.I)
+
+
+class BlindSession:
+  """Session wrapper that hides the engineer's files from the blind role.
+
+  Delegates everything to the wrapped session except `exec` and `read_file`,
+  which refuse any command or path touching /tmp/ple or an output folder by
+  raising: `run_tool` turns the raise into an error string for the model.
+  Any refused call marks the session dirty, and the harness then discards
+  the whole blind reply.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+  """
+
+  def __init__(self, session):
+    self._session = session
+    self.clean = True
+
+  def __getattr__(self, name):
+    return getattr(self._session, name)
+
+  def _guard(self, arg):
+    """Refuses a command or path that touches a forbidden location.
+
+    Args:
+      arg: The command string or file path about to be used.
+
+    Raises:
+      ValueError: The argument names /tmp/ple or an output folder.
+    """
+    if FORBIDDEN_PATH.search(str(arg)):
+      self.clean = False
+      raise ValueError(f"forbidden path: {arg}")
+
+  async def exec(self, command, timeout_sec=None):
+    """Runs a command unless it touches a forbidden location.
+
+    Args:
+      command: The command to run in the task container.
+      timeout_sec: Optional timeout in seconds, passed through.
+
+    Returns:
+      The wrapped session's command result dictionary.
+
+    Raises:
+      ValueError: The command names /tmp/ple or an output folder.
+    """
+    self._guard(command)
+    return await self._session.exec(command, timeout_sec=timeout_sec)
+
+  async def read_file(self, path):
+    """Reads a file unless it lies in a forbidden location.
+
+    Args:
+      path: The file path to read.
+
+    Returns:
+      The wrapped session's file bytes.
+
+    Raises:
+      ValueError: The path is in /tmp/ple or an output folder.
+    """
+    self._guard(path)
+    return await self._session.read_file(path)
 
 
 def tool(name, description, **params):
@@ -1886,7 +1971,156 @@ async def _solve(session):
       summary = reply
 
   await run_search()
+
+  async def run_anchors() -> None:
+    """Cross-checks the worker's analysis quantities blind.
+
+    Reads /tmp/ple/anchors.json (the worker writes it when the ledger has
+    "analysis" rows). A fresh READ_ONLY conversation re-derives each
+    quantity from the task's source documents without ever seeing the
+    value or basis, through a `BlindSession` that refuses /tmp/ple and any
+    output folder; a reply the blind role touched either with is discarded.
+    A relative difference above ANCHOR_TOLERANCE percent (of the larger
+    magnitude) is a conflict. All conflicts go to ONE arbiter conversation,
+    whose verdict is sent ONCE to the worker: fix per the named wrong
+    assumption, and design for the higher demand where the arbiter leaves
+    the conflict UNRESOLVED. One round, never raises: a failure costs the
+    log line only.
+
+    Args:
+      None. Mutates `summary` (nonlocal).
+    """
+    nonlocal summary
+    if not ANCHORS or not LEDGER:
+      return
+    try:
+      try:
+        raw = (await session.read_file("/tmp/ple/anchors.json")).decode(
+            "utf-8", "replace"
+        )
+      except Exception:  # pylint: disable=broad-except
+        return
+      try:
+        anchors = json.loads(raw)
+      except ValueError:
+        return
+      if not isinstance(anchors, list):
+        return
+      ask = [
+          {
+              "id": anchor.get("id"),
+              "name": anchor.get("name"),
+              "units": anchor.get("units"),
+              "case": anchor.get("case"),
+          }
+          for anchor in anchors
+          if isinstance(anchor, dict) and anchor.get("id") is not None
+      ]
+      if not ask or not time_for(until(CHECK_SHARE / 2)):
+        return
+      wrapper = BlindSession(session)
+      reply = await agent(
+          wrapper,
+          conversation(
+              ANCHOR_BLIND,
+              wrapper,
+              "## Task\n"
+              f"{task}\n\n## Quantities to derive\n{json.dumps(ask)}",
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      if not wrapper.clean:
+        await session.log("anchors: discarded (forbidden path read)")
+        return
+      pos = reply.find("[")
+      derived = None
+      if pos != -1:
+        try:
+          derived = json.loads(reply[pos : reply.rfind("]", pos) + 1])
+        except ValueError:
+          derived = None
+      if not isinstance(derived, list):
+        await session.log("anchors: derivations unparsable")
+        return
+      by_id = {}
+      for item in derived:
+        if isinstance(item, dict) and item.get("id") is not None:
+          by_id[anchor_key(item["id"])] = item
+      conflicts = []
+      for anchor in anchors:
+        if not isinstance(anchor, dict) or anchor.get("id") is None:
+          continue
+        item = by_id.get(anchor_key(anchor["id"]))
+        if not item:
+          continue
+        try:
+          anchor_value = float(anchor["value"])
+          blind_value = float(item["value"])
+        except (KeyError, TypeError, ValueError):
+          continue
+        diff = abs(anchor_value - blind_value) / max(
+            abs(anchor_value), abs(blind_value), 1e-12
+        ) * 100
+        if diff > ANCHOR_TOLERANCE:
+          conflicts.append(anchor)
+      await session.log(f"anchors: n={len(anchors)} conflicts={len(conflicts)}")
+      if not conflicts or not time_for(until(CHECK_SHARE / 2)):
+        return
+      verdict = await agent(
+          session,
+          conversation(
+              ANCHOR_ARBITER,
+              session,
+              "## Engineer's values\n"
+              f"{json.dumps(conflicts)}\n\n## Independent derivations\n"
+              + json.dumps(
+                  [
+                      item
+                      for item in derived
+                      if isinstance(item, dict)
+                      and any(
+                          anchor_key(item.get("id"))
+                          == anchor_key(anchor.get("id"))
+                          for anchor in conflicts
+                      )
+                  ]
+              ),
+          ),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      verdict = (verdict or "").strip()
+      if not verdict:
+        return
+      work.append({
+          "role": "user",
+          "content": (
+              "A blind re-derivation of your analysis quantities disagreed"
+              " with /tmp/ple/anchors.json; an arbiter compared both"
+              " derivations:\n"
+              + verdict[:2000]
+              + "\n\nFix the wrong assumption it names, with its citation;"
+              " for every conflict left UNRESOLVED, redesign the affected"
+              " checks for the higher of the two demands. Update"
+              " /tmp/ple/ledger.json and /tmp/ple/anchors.json if the design"
+              " changed, re-run the check script, then reply with the"
+              " complete updated summary of all deliverables, in the same"
+              " format as your previous summary."
+          ),
+      })
+      fix_reply = (
+          await agent(session, work, TOOLS, until(CHECK_SHARE / 2), final=True)
+      )
+      # Final-message protection: graders read final_message.md, so a short
+      # or empty anchor-round reply must never overwrite a real summary
+      if fix_reply and len(fix_reply) > 200:
+        summary = fix_reply
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"anchors: failed: {type(exc).__name__}")
+
   await run_gate()
+  await run_anchors()
   await run_clause_gate()
   await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
