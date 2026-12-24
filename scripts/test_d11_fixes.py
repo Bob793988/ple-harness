@@ -16,28 +16,40 @@
 
 1. The register survives later worker rounds: the next work message after a
    clause-gate merge is prefixed with the master-copy note, the good
-   register is saved, and a shrunken register is restored (at most twice),
+   register is saved byte-exactly inside the container (a "path!member"
+   register inside an archive included), and a shrunken register is
+   restored (at most twice),
 2. a constant objective (>= 10 evaluations, one distinct value) routes a
    fix message, and 100+ evaluations with no rejection add the limits
    line; the log carries distinct=D,
 3. consecutive 429s step the reasoning effort down the ladder
    (default -> high -> medium -> low, skipping levels at or above the
-   default); the lower level holds for the next 10 requests; only 429s
-   count; EFFORT_FALLBACK=0 restores the single-level behavior.
+   default); the lower level holds for the next 10 requests, the step
+   restarts the retry waits, and the effort recovers one level up inside
+   the same step once the hold runs out; only 429s count;
+   EFFORT_FALLBACK=0 restores the single-level behavior.
 
-Each case fails on aca1438 and passes after the fix. Runs without real
-dependencies: `openai` is stubbed, the agent loop and the session are
-fakes; harness.py is reloaded per env group because the switches are read
-at import time.
+Each case fails on aca1438 (fixes 1-3) or 61b77e7 (the review fixes) and
+passes after the fix. Runs without real dependencies: `openai` is stubbed,
+the agent loop and the session are fakes - except the register-copy case,
+which builds a real submission.zip and runs the real copy script through
+a local bash. harness.py is reloaded per env group because the switches
+are read at import time.
 """
 
 import asyncio
 import importlib
+import io
 import json
 import os
 import pathlib
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 import types
+import zipfile
 
 os.environ.setdefault("MODEL_NAME", "test-model")
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -65,9 +77,9 @@ def check(name, cond):
   RESULTS.append((name, bool(cond)))
 
 
-def clause_out(rows, missing, uncovered=()):
+def clause_out(rows, missing, uncovered=(), register="./register.csv"):
   lines = ["CLAUSE_RESULT=" + json.dumps({
-      "register": "./register.csv", "rows": rows, "clauses": 109,
+      "register": register, "rows": rows, "clauses": 109,
       "missing": missing, "uncited_docs": []}), "UNCOVERED"]
   lines += [f"- {u}" for u in uncovered]
   lines.append("STATUS_STATEMENTS")
@@ -141,6 +153,12 @@ class Session:
                                         " lines)\nDO_NOT_CITE"}
     if "PLECLAUSE" in command:
       return {"exit_code": 0, "output": self.clause_outputs.next()}
+    if "PLECOPY" in command:
+      argv = shlex.split(command.split("<<")[0])
+      src, base = argv[-2], argv[-1]
+      member = src.partition("!")[2] or src
+      return {"exit_code": 0, "output": "REGISTER_COPY=" + base + "."
+              + member.rsplit(".", 1)[-1].lower()}
     if "PLEREG" in command:
       return {"exit_code": 0, "output": "REGISTER_ROWS=51\nREGISTER_RESULT="
                                         + json.dumps(
@@ -161,8 +179,8 @@ class Session:
       return json.dumps(self.uncovered).encode()
     if path.endswith("register.csv"):
       return self.register_reads.next().encode()
-    if path.endswith("register_good"):
-      return GOOD_ROWS.encode()
+    if "register_example" in path:
+      return self.register_reads.next().encode()
     if path.endswith("space.json"):
       if self.space is None:
         raise RuntimeError("missing file")
@@ -280,7 +298,7 @@ def case_1():
       notes and notes[0].index(MERGE_NOTE)
       < notes[0].index("A reviewer checked your files"))
   check("1: the good register is saved", any(
-      path.startswith("/tmp/ple/register_good.") for path in session.written))
+      "clauses: saved rows=51 missing=0" in line for line in session.logs))
   check("1: a shrunken register is restored", any(
       "clauses: restored rows=20->51 missing=0" in line
       for line in session.logs))
@@ -401,10 +419,194 @@ def case_3():
   importlib.reload(harness)
 
 
+class LocalSession(Session):
+  """Fake session whose register copies run for real through local bash.
+
+  The copy command is executed with subprocess in `tmpdir`, so the actual
+  REGISTER_COPY script reads and writes real files; read_file refuses
+  "path!member" paths like a real container and otherwise reads real
+  files from disk when they exist.
+  """
+
+  def __init__(self, tmpdir, **kwargs):
+    super().__init__(**kwargs)
+    self.tmpdir = str(tmpdir)
+    self.workdir = self.tmpdir
+
+  async def exec(self, command, timeout_sec=120):
+    if "PLECOPY" in command:
+      proc = subprocess.run(
+          ["bash", "-c", command], cwd=self.tmpdir, capture_output=True,
+          text=True,
+      )
+      return {"exit_code": proc.returncode, "output": proc.stdout}
+    return await super().exec(command, timeout_sec)
+
+  async def read_file(self, path):
+    if "!" in path:
+      raise RuntimeError("missing file")
+    candidate = pathlib.Path(path)
+    if candidate.exists():
+      return candidate.read_bytes()
+    return await super().read_file(path)
+
+
+def clean_copies():
+  for path in ("register_good.csv", "register_good.xlsx",
+               "register_example.csv", "register_example.xlsx"):
+    pathlib.Path("/tmp/ple", path).unlink(missing_ok=True)
+
+
+def case_4():
+  """Fix 1 for real files: the register copy is byte-exact from a zip."""
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix="ple_case4_"))
+  csv_rows = "document,clause,requirement,value\nspec.md,2.1,wind speed,40\n"
+  xlsx_buf = io.BytesIO()
+  with zipfile.ZipFile(xlsx_buf, "w") as zf:
+    zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types/>')
+    zf.writestr(
+        "xl/worksheets/sheet1.xml", "<row><c><v>40</v></c></row>")
+  xlsx_bytes = xlsx_buf.getvalue()
+  with zipfile.ZipFile(tmp / "submission.zip", "w") as zf:
+    zf.writestr("constraint_register.csv", csv_rows)
+    zf.writestr("constraint_register.xlsx", xlsx_bytes)
+  uncovered = [{"document": "spec.md", "clause": "2.1",
+                "text": "The design wind speed shall not exceed 40 m/s."}]
+  try:
+    clean_copies()
+    reg = "./submission.zip!constraint_register.csv"
+    session = LocalSession(tmp, clause_outputs=[
+        clause_out(51, 3, ["spec.md | 2.1 | wind speed"], register=reg),
+        clause_out(51, 0, register=reg),
+        clause_out(51, 0, register=reg),
+    ], uncovered=uncovered)
+    stub = AgentStub()
+    run_case(session, stub)
+    good = pathlib.Path("/tmp/ple/register_good.csv")
+    check("4: the zip csv register is copied byte-exact",
+          good.exists() and good.read_text() == csv_rows)
+    check("4: the csv save is logged with rows and missing", any(
+        "clauses: saved rows=51 missing=0" in line for line in session.logs))
+    check("4: the decider gets the real format example", any(
+        "spec.md,2.1,wind speed,40" in text for text in stub.user_texts()))
+    regx = "./submission.zip!constraint_register.xlsx"
+    session2 = LocalSession(tmp, clause_outputs=[
+        clause_out(51, 3, ["spec.md | 2.1 | wind speed"], register=regx),
+        clause_out(51, 0, register=regx),
+        clause_out(51, 0, register=regx),
+    ], uncovered=uncovered)
+    run_case(session2, AgentStub())
+    sheet = b"<row><c><v>40</v></c></row>"
+    good_x = pathlib.Path("/tmp/ple/register_good.xlsx")
+    check("4: the zip xlsx register is copied byte-exact", good_x.exists()
+          and zipfile.ZipFile(good_x).read("xl/worksheets/sheet1.xml")
+          == sheet)
+    check("4: the xlsx save is logged with rows and missing", any(
+        "clauses: saved rows=51 missing=0" in line for line in session2.logs))
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+    clean_copies()
+
+
+def case_5():
+  """Fix 3 continued: the effort recovers inside one long agent step."""
+  os.environ.update({key: str(value) for key, value in DEFAULT_ENV.items()})
+  import harness  # noqa: PLC0415
+  importlib.reload(harness)
+  harness.RETRY_WAITS = (0,) * 8
+
+  def reply(tool_call):
+    if tool_call:
+      call = {"id": "c1", "type": "function",
+              "function": {"name": "bash", "arguments": "{}"}}
+      message = types.SimpleNamespace(
+          content="", tool_calls=[call],
+          model_dump=lambda exclude_none=True: {
+              "role": "assistant", "content": "", "tool_calls": [call]})
+      choice = types.SimpleNamespace(
+          message=message, finish_reason="tool_calls")
+    else:
+      message = types.SimpleNamespace(
+          content="ok", tool_calls=None,
+          model_dump=lambda exclude_none=True: {
+              "role": "assistant", "content": "ok"})
+      choice = types.SimpleNamespace(message=message, finish_reason="stop")
+    usage = types.SimpleNamespace(
+        prompt_tokens=10, completion_tokens=5, prompt_tokens_details=None)
+    return types.SimpleNamespace(choices=[choice], usage=usage)
+
+  class Completions:
+    def __init__(self, errors, tool_successes):
+      self.errors = list(errors)
+      self.tool_successes = tool_successes
+      self.calls = []
+
+    async def create(self, **kwargs):
+      self.calls.append(kwargs)
+      if self.errors:
+        raise self.errors.pop(0)
+      if self.tool_successes > 0:
+        self.tool_successes -= 1
+        return reply(True)
+      return reply(False)
+
+  class Session5:
+    def __init__(self):
+      self.workdir = "/task"
+      self.final_message = ""
+      self.logs = []
+
+    def time_left(self):
+      return None
+
+    async def log(self, text):
+      self.logs.append(text)
+
+    async def usage(self, *args):
+      pass
+
+  async def run_tool(session, function):
+    return "[]"
+
+  harness.run_tool = run_tool
+  messages = [
+      {"role": "system", "content": "system prompt"},
+      {"role": "user", "content": "task"},
+  ]
+  session = Session5()
+  completions = Completions([_APIError(429) for _ in range(4)], 21)
+  harness.client = types.SimpleNamespace(
+      chat=types.SimpleNamespace(completions=completions))
+  asyncio.run(harness.agent(session, messages, harness.TOOLS, 60))
+  check("5: the effort returns to the default inside the same step",
+      completions.calls[-1]["reasoning_effort"] == "high")
+  check("5: the recovery is logged", any(
+      "effort: high restored" in line for line in session.logs))
+  check("5: the step-down happened first", any(
+      "effort: medium after 4 x 429" in line for line in session.logs))
+
+  session = Session5()
+  completions2 = Completions([_APIError(429) for _ in range(8)], 0)
+  harness.RETRY_WAITS = (0.01,) * 3
+  harness.client = types.SimpleNamespace(
+      chat=types.SimpleNamespace(completions=completions2))
+  raised = None
+  try:
+    asyncio.run(harness.agent(session, messages, harness.TOOLS, 60))
+  except Exception as exc:  # pylint: disable=broad-except
+    raised = exc
+  check("5: the step-down restarts the retry waits", raised is None and
+        completions2.calls[-1]["reasoning_effort"] == "low")
+  check("5: both step-downs are logged", any(
+      "effort: low after 6 x 429" in line for line in session.logs))
+
+
 def main():
   case_1()
   case_2()
   case_3()
+  case_4()
+  case_5()
   failed = [name for name, ok in RESULTS if not ok]
   for name, ok in RESULTS:
     print(("PASS" if ok else "FAIL") + f": {name}")

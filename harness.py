@@ -128,6 +128,19 @@ try:
     CLAUSE_SCAN = _clause_file.read()
 except OSError:
   CLAUSE_SCAN = ""
+# Byte-exact register copy (D11 review): scan_clauses reports a register
+# inside an archive as "path!member", which read_file cannot open, and a
+# text round-trip corrupts xlsx. The copy runs inside the container and
+# writes the member's bytes out verbatim. Lead-tested script.
+REGISTER_COPY = """\
+import sys, zipfile
+src, base = sys.argv[1], sys.argv[2]
+path, _, member = src.partition("!")
+data = zipfile.ZipFile(path).read(member) if member else open(path, "rb").read()
+out = base + "." + (member or path).rsplit(".", 1)[-1].lower()
+open(out, "wb").write(data)
+print("REGISTER_COPY=" + out)
+"""
 # Design margin (D9-B, code since D10-B): the design is re-analysed on cases
 # the agent is not shown, so ledger rows whose demand is a model response
 # (demand_source "analysis") must keep their ratio at or under MARGIN. The
@@ -973,7 +986,10 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
   up once `session.token_used` reaches `budget_share` of `TOKEN_BUDGET`,
   whether or not the step is final, so a runaway worker is stopped too.
   Consecutive 429s step the request down `EFFORT_LADDER` and hold the lower
-  level for the following requests.
+  level for the following requests; the hold counts down inside the loop,
+  so a long step recovers to the higher level instead of staying low. A
+  step-down also restarts the retry waits, so reaching a lower level does
+  not take the whole ladder of waits.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -1050,6 +1066,7 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
         ):
           idx += 1
           hold = 10
+          waits = iter(RETRY_WAITS)
           session.effort_idx = idx
           session.effort_hold = hold
           await session.log(f"effort: {ladder[idx]} after {fours} x 429")
@@ -1062,6 +1079,11 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
     fours = 0
     if hold > 0:
       hold -= 1
+      if hold == 0 and idx > 0:
+        # the hold ran out inside this step: one level back up, held again
+        idx -= 1
+        hold = 10
+        await session.log(f"effort: {ladder[idx]} restored")
     session.effort_idx = idx
     session.effort_hold = hold
     if reply.usage:
@@ -1756,12 +1778,57 @@ async def _solve(session):
         f" needs_check={needs_check}"
     )
 
+  async def copy_register(src, base):
+    """Copies a register deliverable to `base`.<ext>, byte for byte.
+
+    The deliverable may live inside an archive, which scan_clauses reports
+    as "path!member"; the copy runs inside the container so an xlsx
+    survives verbatim.
+
+    Args:
+      src: The register path, optionally "path!member" inside an archive.
+      base: The copy's path without extension; the script appends the
+        extension of the member or file.
+
+    Returns:
+      The copy's path, from the script's REGISTER_COPY line.
+
+    Raises:
+      RuntimeError: The script printed no REGISTER_COPY line.
+    """
+    check = await session.exec(
+        f"timeout 300 python3 - {shlex.quote(src)} {shlex.quote(base)}"
+        f" <<'PLECOPY'\n{REGISTER_COPY}PLECOPY",
+        timeout_sec=300,
+    )
+    out = str(check.get("output", ""))
+    mark = out.rfind("REGISTER_COPY=")
+    if mark == -1:
+      detail = [line for line in out.splitlines() if line.strip()]
+      raise RuntimeError(
+          detail[-1][:120] if detail else "no REGISTER_COPY line"
+      )
+    return out[mark + len("REGISTER_COPY=") :].splitlines()[0].strip()
+
   async def register_example(path):
-    """First rows of the current register, as the decider's format example."""
+    """First rows of the current register, as the decider's format example.
+
+    Reads from a byte-exact copy: a register inside an archive reaches the
+    harness as "path!member", which read_file cannot open, so without the
+    copy the decider would get no format example at all.
+
+    Args:
+      path: The register path, optionally "path!member" inside an archive.
+
+    Returns:
+      The register's first non-empty lines, or a fallback note when the
+      copy or the text decode fails (an xlsx stays binary).
+    """
     if not path:
       return "(no register deliverable found)"
     try:
-      data = (await session.read_file(path)).decode("utf-8", "replace")
+      copied = await copy_register(path, f"{LEDGER_DIR}/register_example")
+      data = (await session.read_file(copied)).decode("utf-8", "replace")
     except Exception:  # pylint: disable=broad-except
       return f"(open {path} with your tools to see the columns)"
     lines = [line for line in data.splitlines() if line.strip()][:5]
@@ -2056,16 +2123,20 @@ async def _solve(session):
   async def save_register_good(scan):
     """Copies the register and remembers its row and missing counts.
 
-    The saved copy at /tmp/ple/register_good.<ext> is what a restore
-    rebuilds from; a later scan that improves on the saved counts updates
-    it (a legitimate improvement, not a loss).
+    The copy is made inside the container as bytes, because the register
+    usually arrives as "path!member" inside an archive and a text
+    round-trip corrupts an xlsx; the saved file at
+    /tmp/ple/register_good.<ext> is what a restore rebuilds from. A later
+    scan that improves on the saved counts updates it (a legitimate
+    improvement, not a loss).
 
     Args:
       scan: The dict returned by `scan_clauses`, or None.
 
     Returns:
       None. Mutates `register_good`, `saved_rows`, `saved_missing`
-      (nonlocal).
+      (nonlocal); the counts are set only after the copy worked, and a
+      failed copy is logged.
     """
     nonlocal register_good, saved_rows, saved_missing
     if not register_asked or not current_register:
@@ -2074,20 +2145,21 @@ async def _solve(session):
     if not isinstance(result, dict):
       return
     try:
-      saved_rows = int(result.get("rows") or 0)
-      saved_missing = int(result.get("missing") or 0)
+      rows = int(result.get("rows") or 0)
+      missing = int(result.get("missing") or 0)
     except (TypeError, ValueError):
       return
-    ext = os.path.splitext(current_register)[1] or ".txt"
-    target = f"{LEDGER_DIR}/register_good{ext}"
     try:
-      data = (await session.read_file(current_register)).decode(
-          "utf-8", "replace"
+      target = await copy_register(
+          current_register, f"{LEDGER_DIR}/register_good"
       )
-      await session.write_file(target, data)
-    except Exception:  # pylint: disable=broad-except
+    except Exception as exc:  # pylint: disable=broad-except
+      detail = str(exc) or type(exc).__name__
+      await session.log(f"clauses: save failed: {detail[:120]}")
       return
     register_good = target
+    saved_rows, saved_missing = rows, missing
+    await session.log(f"clauses: saved rows={rows} missing={missing}")
 
   async def run_register_watch() -> None:
     """Re-scans after later work rounds; restores a shrunken register.

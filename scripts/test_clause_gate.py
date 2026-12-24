@@ -33,6 +33,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 import tempfile
@@ -333,6 +334,12 @@ class Session:
               {"file": "./register.csv", "rows": 4, "uncited": [],
                "dead_cited": 0, "dead_rows": []}),
       }
+    if "PLECOPY" in command:
+      argv = shlex.split(command.split("<<")[0])
+      src, base = argv[-2], argv[-1]
+      member = src.partition("!")[2] or src
+      return {"exit_code": 0, "output": "REGISTER_COPY=" + base + "."
+              + member.rsplit(".", 1)[-1].lower()}
     return {"exit_code": 0, "output": "PKG_MISSING=[]"}
 
   async def read_file(self, path):
@@ -343,6 +350,8 @@ class Session:
         raise RuntimeError("missing file")
       return json.dumps(self.no_requirements).encode()
     if path.endswith("register.csv"):
+      return REGISTER_CSV.encode()
+    if "register_example" in path:
       return REGISTER_CSV.encode()
     if path.endswith("ledger.json"):
       return LEDGER_OK.encode()
