@@ -138,6 +138,10 @@ def build_synthetic(root):
       "# Old criteria rev 1\nStatus: superseded - do not cite.\n"
       "2.1 The design wind speed shall not exceed 35 m/s.\n",
       encoding="utf-8")
+  (docs / "governing.md").write_text(
+      "# Governing criteria\n\n"
+      "The superseded revision old_rev.md is replaced by this document.\n\n"
+      "1.1 The acoustic limit shall not exceed 55 dB.\n", encoding="utf-8")
   (root / "register.csv").write_text(
       "document,clause,requirement,value,units\n"
       "docs/criteria.md,2.1,design wind speed,40,m/s\n"
@@ -145,10 +149,15 @@ def build_synthetic(root):
       "docs/criteria.md,2.1,wind speed wrong value,96,m/s\n"
       "docs/criteria.md,9.9,clause does not exist,10,-\n"
       "docs/old_rev.md,2.1,superseded authority,35,m/s\n"
-      "GHOST-99 / docs/criteria.md,2.1,ghost document,40,m/s\n"
+      "GHOST-99,2.1,ghost document,40,m/s\n"
       "docs/criteria.md,3.1,storage height conversion,39.4,ft\n"
-      "docs/criteria.md,2.1,many numbers,1 2 3 4 5 6 7 8 9,-\n",
+      "docs/criteria.md,2.1,many numbers,1 2 3 4 5 6 7 8 9,-\n"
+      "docs/governing.md,1.1,acoustic limit,55,dB\n",
       encoding="utf-8")
+  (root / "task.md").write_text(
+      "Deliver the design and a requirements register. One document per"
+      " row, at most three clauses and at most eight numbers in a row."
+      " At most 150 rows are judged.\n", encoding="utf-8")
 
 
 def case_stored():
@@ -190,17 +199,17 @@ def case_synthetic():
     build_synthetic(tmp)
     result, suspects = run_gate(tmp)
     check("synthetic: rows counted",
-          result is not None and int(result.get("rows") or 0) == 8)
+          result is not None and int(result.get("rows") or 0) == 9)
     joined = "\n".join(suspects)
     check("synthetic: a correct row stays clean",
           "design wind speed,40" not in joined
           and "design wind speed | 40" not in joined)
     check("synthetic: two documents are flagged",
           "cites 2 documents (limit 1)" in joined)
-    check("synthetic: a do-not-cite document is flagged",
-          "which is marked do-not-cite" in joined)
     check("synthetic: a ghost document is flagged",
-          "GHOST-99 which is not in the workspace" in joined)
+          "GHOST-99" in joined and "no workspace document" in joined)
+    check("synthetic: the ghost flag survives a text register that names"
+          " the ghost", "GHOST-99" in joined)
     check("synthetic: a clause the document lacks is flagged",
           "9.9 does not occur in docs/criteria.md" in joined)
     check("synthetic: a value the clause does not state is flagged",
@@ -209,24 +218,44 @@ def case_synthetic():
           "carries 9 numbers (limit 8)" in joined)
     check("synthetic: a shown unit conversion stays clean",
           "39.4" not in joined and "storage height" not in joined)
+    check("synthetic: a document that supersedes another stays clean",
+          "governing" not in joined and "1.1" not in joined)
     check("synthetic: the count matches the printed lines",
           int(result.get("suspects") or 0) == len(suspects)
           and len(suspects) > 0)
+    check("synthetic: the task text states the row limit",
+          result is not None and int(result.get("row_limit") or 0) == 150)
 
+    task = (tmp / "task.md").read_text(encoding="utf-8")
     (tmp / "task.md").write_text(
         "Scored on recall. The value column is a record for the reviewer"
         " and is not itself scored. At most 150 rows are judged.\n",
         encoding="utf-8")
     result2, suspects2 = run_gate(tmp)
-    (tmp / "task.md").unlink()
+    (tmp / "task.md").write_text(task, encoding="utf-8")
     check("synthetic: a task that does not score values disables the"
           " value check",
           result2 is not None
           and not any("is not stated by the cited clause" in s
                       for s in suspects2))
 
+    no_limits = tmp / "nolimits"
+    no_limits.mkdir()
+    (no_limits / "docs").mkdir()
+    shutil.copy(tmp / "docs" / "criteria.md", no_limits / "docs")
+    (no_limits / "register.csv").write_text(
+        "document,clause,requirement,value,units\n"
+        "docs/criteria.md,2.1,wind speed two docs,40,m/s\n",
+        encoding="utf-8")
+    result4, _ = run_gate(no_limits)
+    check("synthetic: limits apply only when the task states them",
+          result4 is not None and result4.get("suspects") == 0
+          and not result4.get("rows_over_limit"))
+
     over = tmp / "over"
     (over / "output").mkdir(parents=True)
+    (over / "task.md").write_text("At most 150 rows are judged.\n",
+                                  encoding="utf-8")
     rows = ["document,clause,requirement,value,units"]
     for i in range(151):
       rows.append(f"docs/criteria.md,2.1,requirement {i},{i},-")
@@ -240,12 +269,12 @@ def case_synthetic():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def clause_out(missing, rows=4, suspects=(), over=False):
+def clause_out(missing, rows=4, suspects=(), over=False, row_limit=0):
   lines = ["CLAUSE_RESULT=" + json.dumps({
       "register": "./register.csv", "rows": rows, "clauses": 10,
       "missing": missing, "uncited_docs": [],
       "suspects": len(suspects), "rows_over_limit": over,
-      "row_limit": 150}), "UNCOVERED", "REGISTER_SUSPECTS"]
+      "row_limit": row_limit}), "UNCOVERED", "REGISTER_SUSPECTS"]
   lines += [f"- {s}" for s in suspects]
   lines.append("STATUS_STATEMENTS")
   return "\n".join(lines)
@@ -317,6 +346,36 @@ class Session:
     return len(content)
 
 
+class RealScanSession(Session):
+  """Fake session whose clause scan is the REAL script over a workspace."""
+
+  def __init__(self, workdir):
+    super().__init__([])
+    self.workdir = str(workdir)
+    self.instruction = (
+        "Deliver a requirements register as a csv named register.csv."
+        " The report `summary.pdf` must be included. One document per"
+        " row, at most three clauses and at most eight numbers in a row."
+        " At most 150 rows are judged.")
+
+  async def exec(self, command, timeout_sec=120):
+    self.exec_commands.append(command)
+    if "PLECLAUSE" in command:
+      self.clause_execs += 1
+      body = command.split("<<'PLECLAUSE'\n", 1)[1]
+      body = body.rsplit("\nPLECLAUSE", 1)[0]
+      handle = tempfile.NamedTemporaryFile(
+          "w", suffix=".py", delete=False, encoding="utf-8")
+      handle.write(body)
+      handle.close()
+      proc = subprocess.run(
+          [sys.executable, handle.name], capture_output=True, text=True,
+          cwd=self.workdir, timeout=300)
+      os.unlink(handle.name)
+      return {"exit_code": proc.returncode, "output": proc.stdout}
+    return await super().exec(command, timeout_sec)
+
+
 class Stub:
   """Fake `agent`: canned replies per conversation kind, records calls."""
 
@@ -380,15 +439,24 @@ def case_harness():
   check("harness: the suspect row rides in the merge message", any(
       "## Register hygiene" in p and "cites 2 documents (limit 1)" in p
       for p in prompts))
-  check("harness: the merge message carries the exact sentence", any(
-      HYGIENE_MARK in p and "put rows for hard requirements first" in p
-      and "keep at most 150 rows unless the task says otherwise" in p
+  check("harness: the merge message carries the exact instruction", any(
+      "The scan can be wrong. Check each row against its source." in p
+      and "Put rows for hard requirements first." in p
       for p in prompts))
+  check("harness: no row limit is mentioned when the task states none",
+        prompts and "keep at most" not in prompts[0].lower()
+        and "Keep at most" not in prompts[0])
   check("harness: the rescan logs before/after/rows", any(
       "register_suspect before=1 after=0 rows=" in line
       for line in session.logs))
   check("harness: no extra model round beyond the merge",
         len(prompts) == 1)
+
+  harness, session, stub, summary = run_case(
+      [clause_out(0, suspects=("cites GHOST-99 | row",), row_limit=150)])
+  prompts = stub.merge_prompts()
+  check("harness: the row limit appears only when the scan states it", any(
+      "Keep at most 150 rows." in p for p in prompts))
 
   harness, session, stub, summary = run_case([FULL_SUSPECT])
   prompts = stub.merge_prompts()
@@ -426,6 +494,35 @@ def case_harness():
         os.environ.pop(key, None)
       else:
         os.environ[key] = value
+
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix="ple_hygr_"))
+  try:
+    build_synthetic(tmp / "work")
+    session3 = RealScanSession(tmp / "work")
+    for key, value in (("LEDGER", "1"), ("REGISTER", "1"), ("CLAUSES", "1"),
+                       ("SEARCH", "0"), ("ANCHORS", "0"), ("REVIEW", "0")):
+      os.environ[key] = value
+    try:
+      importlib.reload(harness)
+      stub3 = Stub()
+      harness.agent = stub3
+      asyncio.run(harness.solve(session3))
+    finally:
+      for key in ("LEDGER", "REGISTER", "CLAUSES", "SEARCH", "ANCHORS",
+                  "REVIEW"):
+        os.environ.pop(key, None)
+    check("harness: the real scan runs and reports the row limit", any(
+        "Keep at most 150 rows." in str(m.get("content", ""))
+        for call in stub3.calls for m in call))
+    check("harness: the real scan's suspects reach the merge message", any(
+        "## Register hygiene" in str(m.get("content", ""))
+        and "cites 2 documents (limit 1)" in str(m.get("content", ""))
+        for call in stub3.calls for m in call))
+    check("harness: the real scan logs the counts", any(
+        "register_suspect before=" in line and "after=" in line
+        for line in session3.logs))
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
 
   check("A8: WORKER carries the evidence rule",
         "never turn missing data into a pass" in harness.WORKER)

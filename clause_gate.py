@@ -50,11 +50,12 @@ NAMED = re.compile(
     r"([A-Z]?-?\d{1,2}(?:[-.]\d{1,2})?|[A-Z])(?![A-Za-z0-9])[ .:\-\u2013\u2014]*(.*)$", re.I)
 # a dash-form number followed by a unit ("1-1.5 m") is a measurement, not
 # a clause; longer units first so "mm" is not read as "m"
-UNIT = re.compile(r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa|gpm|gal|hp|kW|MW|kV|sec|min|hr|ton|m)\b", re.I)
+UNIT = re.compile(r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa|gpm|gal|hp|kW|MW|kV|sec|min|hr|ton|m)\b")
 
 # --- register hygiene (D13-A7): suspect rows, deterministic, no model call
 WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-            "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+            "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+            "twelve": 12}
 # a document-code-like token: "ASCE 7-22", "UFC 3-301-01", "SDC-02", "P-2192"
 DOCREF = re.compile(
     r"(?<![\w.])(?:[A-Z]{2,}[-\s][\w.\-]*\d[\w.\-]*|[A-Z]-\d[\w.\-]*)")
@@ -64,7 +65,9 @@ CLAUSETOK = re.compile(
     r"|\d{1,2}-\d{1,3}(?:\.\d{1,2}){0,2}"
     r"|\d{1,2}(?:\.\d{1,2}){1,3}|\d{1,2})(?![\w.])", re.I)
 NUMTOK = re.compile(
-    r"(?<![\w.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![\w])")
+    r"(?<![\w.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?|-?\.\d+)(?!\d)")
+NUMWORD = re.compile(
+    r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b", re.I)
 UNIT_RE = re.compile(
     r"(\d[\d,]*(?:\.\d+)?)\s*"
     r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa"
@@ -232,16 +235,20 @@ def parse_limits(task_text):
     "number" (numbers per row), "row" (rows judged) and "value" (whether
     the value column is scored, so a contradiction is suspect).
   """
-  limits = {"doc": 1, "clause": 3, "number": 8, "row": 150, "value": True}
+  # a limit exists only when the task states it: briefs differ, and some
+  # accept rows that cite two documents
+  limits = {"doc": None, "clause": None, "number": None, "row": None,
+            "value": True}
   t = " ".join((task_text or "").split())
   words = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
-  m = re.search(words + r"\s+clauses?", t, re.I)
-  if m and word_num(m.group(1)):
-    limits["clause"] = word_num(m.group(1))
-  m = re.search(words + r"\s+numbers?", t, re.I)
-  if m and word_num(m.group(1)):
-    limits["number"] = word_num(m.group(1))
-  m = re.search(r"(?:at most|first|only the first)\s*(\d+)\s+rows", t, re.I)
+  cap = r"(?:at most|no more than|more than|up to|maximum of)\s+"
+  if re.search(r"one document per row|more than one document", t, re.I):
+    limits["doc"] = 1
+  for name, noun in (("clause", "clauses?"), ("number", "numbers?")):
+    m = re.search(cap + words + r"\s+" + noun, t, re.I)
+    if m and word_num(m.group(1)):
+      limits[name] = word_num(m.group(1))
+  m = re.search(r"(?:at most|first)\s+(\d+)\s+(?:register\s+)?rows", t, re.I)
   if m:
     limits["row"] = int(m.group(1))
   if re.search(r"value[^.\n]{0,80}not[^.\n]{0,30}scored", t, re.I):
@@ -262,6 +269,7 @@ def numbers_in(text):
     v = number(m.group(1))
     if v is not None:
       out.append(v)
+  out += [float(WORD_NUM[w.lower()]) for w in NUMWORD.findall(text or "")]
   return out
 
 
@@ -310,15 +318,16 @@ def clause_text_of(clauses_list, toks, body):
   return ""
 
 
-def hygiene(live, bodies, banned, rows, limits):
+def hygiene(live, bodies, rows, limits, label=None):
   """Suspect register rows with reasons (D13-A7).
 
   Args:
     live: doc path -> clause list (empty for long or binary documents).
     bodies: doc path -> extracted text, or None for binaries.
-    banned: doc paths the status statements mark do-not-cite.
     rows: register rows as (whole, clause cells, doc, value, units) strings.
     limits: task-stated limits from `parse_limits`.
+    label: path of the register deliverable, excluded from the corpus so
+      a top-level text register cannot vouch for its own citations.
 
   Returns:
     A list of "reason | row excerpt" strings, counted in full and printed
@@ -327,36 +336,40 @@ def hygiene(live, bodies, banned, rows, limits):
     check instead of the multi-document one.
   """
   out = []
+  reg = os.path.normpath(label) if label else None
+  corpus = "\n".join(
+      b for p2, b in bodies.items()
+      if b and (reg is None or os.path.normpath(p2) != reg))
   for whole, cl, doc, value, units in rows:
     reasons = []
-    cited = sorted(p for p in live if cites(p, whole))
-    refs = (doc + " | " + cl) if doc else cl
+    # only the document cell names the authority; other cells mention
+    # buildings, models and studies without citing them
+    cited = sorted(p for p in live if cites(p, doc or whole))
+    # "EOR-NDDC-A2-S01" also matches a file coded "NDDC-A2": one citation
+    codes = {p: "-".join(code(p)).lower() for p in cited}
+    cited = [p for p in cited if not any(
+        codes[p] and codes[p] != codes[q] and codes[p] in codes[q]
+        for q in cited)]
+    refs = doc or ""
     docrefs = []
     for m in DOCREF.finditer(refs):
       if m.group(0) not in docrefs:
         docrefs.append(m.group(0))
     toks = [(m.group(1), m.group(2)) for m in CLAUSETOK.finditer(cl)]
-    if len(cited) > limits["doc"]:
+    if limits["doc"] and len(cited) > limits["doc"]:
       reasons.append(
           f"cites {len(cited)} documents (limit {limits['doc']})")
-    if len(toks) > limits["clause"]:
+    if limits["clause"] and len(toks) > limits["clause"]:
       reasons.append(
           f"cites {len(toks)} clauses (limit {limits['clause']})")
-    rest = DOCREF.sub(" ", whole)
-    for _, num in toks:
-      rest = re.sub(
-          r"(?<![\w.])" + re.escape(num) + r"(?![\w.])", " ", rest)
-    nums = numbers_in(rest)
-    if len(nums) > limits["number"]:
+    if limits["number"] and len(numbers_in(value)) > limits["number"]:
       reasons.append(
-          f"carries {len(nums)} numbers (limit {limits['number']})")
-    for p in cited:
-      if p in banned:
-        reasons.append(f"cites {p} which is marked do-not-cite")
-    if live:
+          f"carries {len(numbers_in(value))} numbers (limit"
+          f" {limits['number']})")
+    if live and not cited:
       for tok in docrefs:
-        if not any(cites(p, tok) for p in live):
-          reasons.append(f"cites {tok} which is not in the workspace")
+        if tok not in corpus:
+          reasons.append(f"cites {tok}, which no workspace document is or names")
     primary = cited[0] if cited else None
     body = bodies.get(primary) if primary else None
     if primary and body and toks and not any(
@@ -473,6 +486,7 @@ def register():
           pick(heads.get("units")),
       ))
     if rows:
+      heads["sheet"] = sheet is not None
       return label, rows, heads
   return None, [], {}
 
@@ -501,19 +515,16 @@ def main():
       # can be reported as uncited when no register row cites it
       live[p] = clauses(body) if len(body) <= LONG_DOC_CHARS else []
   label, rows, heads = register()
-  try:
-    task_text = json.loads("__TASK_TEXT__")
-  except Exception:
-    task_text = ""
-  if not task_text:
+  # the harness replaces the quoted placeholder by a JSON string literal
+  task_text = "__TASK_TEXT__"
+  if not task_text or task_text.startswith("__TASK"):
     try:
       task_text = open("task.md", encoding="utf-8", errors="replace").read(200000)
     except OSError:
       task_text = ""
   limits = parse_limits(task_text)
-  banned = {p for p, _ in status}
-  suspects = hygiene(live, bodies, banned, rows, limits)
-  over = len(rows) > limits["row"]
+  suspects = hygiene(live, bodies, rows, limits, label)
+  over = bool(limits["row"]) and len(rows) > limits["row"]
   try:
     excused = json.load(open("/tmp/ple/no_requirements.json", encoding="utf-8"))
     excused = [json.dumps(e) for e in excused] if isinstance(excused, list) else [json.dumps([k, v]) for k, v in excused.items()]
@@ -531,7 +542,8 @@ def main():
       "register": label, "rows": len(rows) - len(excused), "clauses": total,
       "missing": len(missing), "uncited_docs": uncited,
       "suspects": len(suspects), "rows_over_limit": over,
-      "row_limit": limits["row"]}))
+      "row_limit": limits["row"] or 0,
+      "sheet": bool(heads.get("sheet"))}))
   try:  # full clause texts for the batched register decisions (D10-B)
     os.makedirs("/tmp/ple", exist_ok=True)
     with open("/tmp/ple/uncovered.json", "w", encoding="utf-8") as f:

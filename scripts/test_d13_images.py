@@ -106,10 +106,13 @@ UNCOVERED = [{"document": "spec.md", "clause": "2.1",
               "text": "The design wind speed shall not exceed 40 m/s."}]
 
 
-def clause_out(rows, missing, uncovered=(), register="./register.csv"):
+def clause_out(rows, missing, uncovered=(), register="./register.csv",
+               sheet=False):
   lines = ["CLAUSE_RESULT=" + json.dumps({
       "register": register, "rows": rows, "clauses": 109,
-      "missing": missing, "uncited_docs": []}), "UNCOVERED"]
+      "missing": missing, "uncited_docs": [], "suspects": 0,
+      "rows_over_limit": False, "row_limit": 0, "sheet": sheet}),
+      "UNCOVERED"]
   lines += [f"- {u}" for u in uncovered]
   lines.append("STATUS_STATEMENTS")
   return "\n".join(lines)
@@ -450,6 +453,57 @@ def case_render():
     mime, encoded, w, h, fw, fh = harness.render_image(noisy, "noise.png")
     check("1: an oversize png is sent as jpeg",
           mime == "image/jpeg" and len(encoded) < harness.IMAGE_JPEG_BYTES)
+
+    wide = PILImage.new("1", (9000, 600), 1)
+    for i in range(93):
+      for y in range(600):
+        wide.putpixel((50 + i * 96, y), 0)
+    buf = _io.BytesIO()
+    wide.save(buf, "PNG")
+    mime, encoded, w, h, fw, fh = harness.render_image(buf.getvalue(),
+                                                       "hairline.png")
+    thin = Image.open(_io.BytesIO(encoded)).convert("L")
+    cols = [min(thin.getpixel((x, y)) for y in range(0, thin.height, 7))
+            for x in range(thin.width)]
+    groups, prev = 0, False
+    for v in cols:
+      dark = v < 250
+      if dark and not prev:
+        groups += 1
+      prev = dark
+    check("1: hairlines on a wide 1-bit sheet survive the downscale",
+          groups >= 85)
+
+    alpha = PILImage.new("RGBA", (800, 600), (0, 0, 0, 0))
+    from PIL import ImageDraw as _ID
+    adraw = _ID.Draw(alpha)
+    adraw.rectangle([0, 290, 799, 310], fill=(0, 0, 0, 255))
+    adraw.rectangle([390, 0, 410, 599], fill=(0, 0, 0, 255))
+    buf = _io.BytesIO()
+    alpha.save(buf, "PNG")
+    mime, encoded, w, h, fw, fh = harness.render_image(buf.getvalue(),
+                                                       "alpha.png")
+    comp = Image.open(_io.BytesIO(encoded)).convert("RGB")
+    corner = comp.getpixel((5, 5))
+    line = comp.getpixel((400, 100))
+    check("1: a transparent png composites on white, not black",
+          min(corner) > 240 and max(line) < 80)
+
+    frames = [PILImage.new("RGB", (600, 400), (v, v, v))
+              for v in (30, 140, 220)]
+    buf = _io.BytesIO()
+    frames[0].save(buf, "TIFF", save_all=True,
+                   append_images=frames[1:])
+    tiff = buf.getvalue()
+    mime, encoded, w, h, fw, fh = harness.render_image(tiff, "pages.tiff")
+    p1 = Image.open(_io.BytesIO(encoded)).convert("L")
+    check("1: a multi-page tiff defaults to page 1",
+          abs(sum(p1.getdata()) / (p1.width * p1.height) - 30) < 12)
+    mime, encoded, w, h, fw, fh = harness.render_image(
+        tiff, "pages.tiff", page=2)
+    p2 = Image.open(_io.BytesIO(encoded)).convert("L")
+    check("1: a multi-page tiff honours page 2",
+          abs(sum(p2.getdata()) / (p2.width * p2.height) - 140) < 12)
 
     tool_images = []
     session = _ToolSession({"sheet.png": png})
@@ -859,7 +913,7 @@ def case_register_xlsx():
 
 
 def case_watch_xlsx():
-  """Fix 6: the watch logs a shrunken workbook register, never restores."""
+  """Fix 6 + R2: a pure register file is restored, a workbook sheet is not."""
   if not D13_READY:
     check("9: the workbook register guard exists in the harness", False)
     return
@@ -875,9 +929,32 @@ def case_watch_xlsx():
   stub = AgentStub(verifier_reply=[
       "FAIL: register.xlsx rows are wrong", "PASS"])
   run_case(session, stub)
-  check("9: the shrunken xlsx register is logged, not restored", any(
-      "no restore" in line and "xlsx" in line for line in session.logs))
-  check("9: no restore conversation runs for a workbook register", not any(
+  check("9: a shrunken pure xlsx register is restored", any(
+      "clauses: restored" in line for line in session.logs))
+  check("9: the restore message reaches the worker", any(
+      "The register lost rows in the last round" in text
+      for text in stub.user_texts()))
+
+  session = Session(
+      clause_outputs=[
+          clause_out(51, 3, ["spec.md | 2.1 | wind speed"],
+                     register="output/submission.zip!book.xlsx",
+                     sheet=True),
+          clause_out(51, 0, register="output/submission.zip!book.xlsx",
+                     sheet=True),
+          clause_out(20, 2, register="output/submission.zip!book.xlsx",
+                     sheet=True),
+          clause_out(51, 0, register="output/submission.zip!book.xlsx",
+                     sheet=True),
+      ],
+      uncovered=UNCOVERED)
+  stub = AgentStub(verifier_reply=[
+      "FAIL: register rows are wrong", "PASS"])
+  run_case(session, stub)
+  check("9: a shrunken workbook-sheet register is logged, not restored",
+        any("no restore" in line and "sheet" in line
+            for line in session.logs))
+  check("9: no restore conversation runs for a workbook sheet", not any(
       "clauses: restored" in line for line in session.logs))
   check("9: no restore message reaches the worker", not any(
       "The register lost rows in the last round" in text

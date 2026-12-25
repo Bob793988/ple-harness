@@ -1068,7 +1068,7 @@ def render_image(data, name, page=None, region=None):
   Args:
     data: Raw bytes of the file.
     name: File name; its extension picks the decoder.
-    page: 1-based page number, for PDFs only.
+    page: 1-based page number, for PDFs and multi-page TIFFs.
     region: Optional fraction region as accepted by `region_px`.
 
   Returns:
@@ -1105,18 +1105,30 @@ def render_image(data, name, page=None, region=None):
     ).to_pil()
   else:
     with Image.open(io.BytesIO(data)) as img:
-      img.load()
+      pages = getattr(img, "n_frames", 1)
+      page_no = int(page) if page else 1
+      if pages > 1:
+        if not 1 <= page_no <= pages:
+          raise ValueError(f"page {page_no} of {pages}")
+        img.seek(page_no - 1)
+        img.load()
       full_w, full_h = img.size
       box = region_px(region, full_w, full_h)
       pil = img.crop(box)
+  if pil.mode in ("RGBA", "LA", "PA") or "transparency" in pil.info:
+    pil = pil.convert("RGBA")
+    white = Image.new("RGBA", pil.size, "white")
+    pil = Image.alpha_composite(white, pil).convert("RGB")
+  elif pil.mode == "1":
+    pil = pil.convert("L")
+  elif pil.mode not in ("RGB", "L"):
+    pil = pil.convert("RGB")
   if max(pil.size) > IMAGE_SIDE:
     ratio = IMAGE_SIDE / max(pil.size)
     pil = pil.resize(
         (max(1, round(pil.width * ratio)), max(1, round(pil.height * ratio))),
         Image.LANCZOS,
     )
-  if pil.mode not in ("RGB", "L"):
-    pil = pil.convert("RGB")
   buf = io.BytesIO()
   pil.save(buf, "PNG")
   encoded, mime = buf.getvalue(), "image/png"
@@ -1157,7 +1169,8 @@ async def view_image(session, args, images):
   except Exception as exc:  # pylint: disable=broad-except
     return f"error: cannot read {path}: {type(exc).__name__}: {str(exc)[:120]}"
   try:
-    mime, encoded, w, h, fw, fh = render_image(
+    mime, encoded, w, h, fw, fh = await asyncio.to_thread(
+        render_image,
         data, path, args.get("page"), args.get("region")
     )
   except Exception as exc:  # pylint: disable=broad-except
@@ -1489,20 +1502,21 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
       continue
     except openai.APIError as exc:
       status = getattr(exc, "status_code", None)
-      if (
-          status == 400
-          and not getattr(session, "images_stripped", False)
-          and strip_images(messages)
-      ):
-        # the API rejects image parts: retry once without them, and keep
-        # the tool off for the rest of the session
-        session.images_stripped = True
-        session.images_disabled = True
-        await session.log(
-            "images: the model API rejected them; all images replaced by"
-            " text and view_image disabled"
-        )
-        continue
+      if status == 400:
+        # a context-full 400 cuts old tool results first; the images go
+        # only when nothing is left to cut, and strip_images returning
+        # False ends the loop once no image is left anywhere
+        if CONTEXT_FULL.search(str(exc)) and await shorten(
+            session, messages
+        ):
+          continue
+        if strip_images(messages):
+          session.images_disabled = True
+          await session.log(
+              "images: the model API rejected them; all images replaced"
+              " by text and view_image disabled"
+          )
+          continue
       if status == 429:
         fours += 1
         if (
@@ -2542,20 +2556,23 @@ async def _solve(session):
       uncited = [str(doc) for doc in result.get("uncited_docs") or []]
       suspects = [str(s) for s in scan.get("suspects") or []]
       suspect_count = int(result.get("suspects") or len(suspects))
-      row_limit = int(result.get("row_limit") or 150)
+      row_limit = int(result.get("row_limit") or 0)
       hygiene_msg = ""
       if suspects or result.get("rows_over_limit"):
         lines = [f"- {s}" for s in suspects[:150]]
         if result.get("rows_over_limit"):
           lines.append(
-              f"- the register has {int(result.get('rows') or 0)} rows"
-              f" (limit {row_limit})")
+              f"- the register has {int(result.get('rows') or 0)} rows")
         hygiene_msg = (
             "## Register hygiene\nThe scan flags these rows as"
             " suspect:\n" + "\n".join(lines)
-            + f"\nfix, split or delete these rows; put rows for hard"
-            f" requirements first; keep at most {row_limit} rows"
-            " unless the task says otherwise")
+            + "\nThe scan can be wrong. Check each row against its"
+            " source. Correct the clause or the number, cite the"
+            " document that really states the value, or split the row."
+            " Delete a row only when no document supports it, and keep"
+            " every row that is right. Put rows for hard requirements"
+            " first."
+            + (f" Keep at most {row_limit} rows." if row_limit else ""))
       if missing == 0 and not uncited:
         if not hygiene_msg:
           return
@@ -2768,14 +2785,15 @@ async def _solve(session):
           await save_register_good(scan)
         return
       if rows < 0.9 * saved_rows or missing > saved_missing + 5:
-        if current_register.lower().endswith(".xlsx"):
-          # a workbook register is rebuilt from the worker's script, and a
-          # byte restore would also undo later design changes in the other
-          # sheets; surface the loss, never restore
+        if result.get("sheet"):
+          # a sheet of a larger workbook is rebuilt from the worker's
+          # script, and a byte restore would also undo later design
+          # changes in the other sheets; surface the loss, never
+          # restore. A pure register file, xlsx included, is restored.
           await session.log(
-              f"clauses: watch: xlsx register shrank rows={rows}"
-              f" missing={missing}; no restore (would undo design changes"
-              " in other sheets)"
+              f"clauses: watch: workbook sheet register shrank"
+              f" rows={rows} missing={missing}; no restore (would undo"
+              " design changes in other sheets)"
           )
           return
         if not budget_ok():
