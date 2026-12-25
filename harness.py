@@ -28,6 +28,8 @@ not to modify any files.
 """
 
 import asyncio
+import base64
+import io
 import json
 import os
 import re
@@ -162,9 +164,22 @@ ANCHOR_TOLERANCE = 15.0
 SEARCH = os.environ.get("SEARCH", "1") == "1"
 SEARCH_KEYWORD = re.compile(
     r"highest|lowest|maximi[sz]e|minimi[sz]e|optimi|least[- ]cost"
-    r"|net savings|economical|installed cost",
+    r"|net savings|economical|installed cost|cost-effective|cheapest"
+    r"|(?:lower|lowest|least|minimum) total cost|total project cost",
     re.I,
 )
+# Images (D13-A): view_image renders drawings, scans and photos into the
+# conversation, so the roles read dimensions and small text off the source
+# documents instead of trusting text extraction. IMAGES=0 restores the
+# text-only tool set.
+IMAGES = os.environ.get("IMAGES", "1") == "1"
+IMAGE_TYPES = (
+    ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".webp", ".pdf",
+)
+IMAGE_SIDE = 2000
+IMAGE_JPEG_BYTES = 1_000_000
+IMAGE_BUDGET = 12_000_000
+IMAGE_DROP = "[image dropped; view it again if needed]"
 try:
   with open(
       os.path.join(
@@ -204,6 +219,31 @@ access. Inspect the task's files with your tools (bash starts in {workdir}), but
 Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method \
 to use, and how to check it."""
 
+# Drawings and scans are source documents (D13-A); with IMAGES=0 the tool
+# does not exist and the note is not sent.
+IMAGE_PROMPT = (
+    " Drawings, scans and photos are source documents; look at each one with"
+    " view_image, and look at your own rendered drawings before delivering"
+    " them."
+)
+if IMAGES:
+  PLANNER += IMAGE_PROMPT
+
+EVIDENCE_RULE = (
+    "Before you mark a requirement, screen or test as passed, find the"
+    " governing record that proves it. If that record is missing,"
+    " incomplete or superseded, or only a non-governing source supports"
+    " it, say exactly what is missing and give the status the procedure"
+    " prescribes for missing evidence (hold, inconclusive, further"
+    " study); never turn missing data into a pass."
+)
+REASONS_RULE = (
+    "Where the task asks for a narrative or design basis, state which"
+    " document governs each conflict and why, which alternatives you"
+    " rejected and why, and which limit governs with its margin, each"
+    " with document and clause."
+)
+
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
 show it is wrong. Compute with code, not by hand; run the calculation, do not estimate. Keep one consistent unit \
@@ -213,7 +253,32 @@ relative to the workdir (for example files/study.xlsx); never tuck a deliverable
 invented (output/, submission/) unless the task explicitly says so - the grader reads the unzipped file at the named \
 path - then open each deliverable again to check it. Write a first complete draft of every deliverable early in the \
 step, then refine it in place: files already written are graded even if the run ends unexpectedly. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
+deliverable, where it is, and the key results. """ + EVIDENCE_RULE + " " + REASONS_RULE
+
+if IMAGES:
+  WORKER += IMAGE_PROMPT
+
+SCRIPT_CHECK = (
+    "If the deliverable is a script, or the task says a script will be run to"
+    " produce the outputs, first copy the delivered files into a scratch"
+    " folder under /tmp/selfcheck and run the script there exactly as the"
+    " task specifies (fresh working directory, the task's exact command and"
+    " arguments), then require exit code 0 and every output file the task"
+    " names to exist; the script must create its own output folders and"
+    " derive paths from its arguments, never assume pre-existing folders"
+    " such as output/. A script that crashes or leaves an output missing is"
+    " a FAIL - check this first, it is the most common fatal gap."
+)
+IFC_CHECK = (
+    "If the deliverable is an IFC file, open it with ifcopenshell during"
+    " your check and require: open succeeds; every GlobalId attribute"
+    " matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are"
+    " fatal schema violations); no required attribute left as $ where the"
+    " schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and"
+    " run ifcopenshell.validate.validate(f, json_logger(),"
+    " express_rules=True) - if _pytest is missing in the environment, do the"
+    " GlobalId and required-attribute checks manually instead and say so."
+)
 
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
 engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
@@ -223,7 +288,7 @@ entire item when a single one of them is violated, so any violation is an immedi
 violated requirement or clause, and the other gaps matter only once every hard requirement holds.
 Check specifically for the mistakes engineers most often make: unit conversions (all lengths, forces, \
 pressures and loads in one consistent unit system), values copied from the wrong table row or code clause, arithmetic \
-slips, and deliverables left unfinished, left at a path other than the one the task names (including wrapped inside a zip or an output folder the engineer invented), or in the wrong format. Do not create or change any file in the workspace. If the deliverable is a script, or the task says a script will be run to produce the outputs, first copy the delivered files into a scratch folder under /tmp/selfcheck and run the script there exactly as the task specifies (fresh working directory, the task's exact command and arguments), then require exit code 0 and every output file the task names to exist; the script must create its own output folders and derive paths from its arguments, never assume pre-existing folders such as output/. A script that crashes or leaves an output missing is a FAIL - check this first, it is the most common fatal gap. If the deliverable is an IFC file, open it with ifcopenshell during your check and require: open succeeds; every GlobalId attribute matches ^[0-9A-Za-z_$]{22}$ (readable names like 'rel_st_BRM' are fatal schema violations); no required attribute left as $ where the schema requires a value (e.g. IfcCartesianPointList2D.CoordList); and run ifcopenshell.validate.validate(f, json_logger(), express_rules=True) - if _pytest is missing in the environment, do the GlobalId and required-attribute checks manually instead and say so. Any error is a FAIL; report the error count. If everything \
+slips, and deliverables left unfinished, left at a path other than the one the task names (including wrapped inside a zip or an output folder the engineer invented), or in the wrong format. Do not create or change any file in the workspace. """ + SCRIPT_CHECK + " " + IFC_CHECK + """ Any error is a FAIL; report the error count. If everything \
 holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each \
 specific enough to fix: the file, the location, the wrong value, and the correct one."""
 
@@ -257,7 +322,44 @@ WORKER_LEDGER = WORKER + (" Before designing, create /tmp/ple/ledger.json: one"
        " load for a case and the largest element demand. The harness will"
        " re-derive these quantities independently." if ANCHORS else ""))
 
-VERIFIER_AUDIT = """You audit whether an engineer's deliverables are complete and feasible. You get the task, the engineer's hard-limit ledger (/tmp/ple/ledger.json), and the latest ledger-check output - never the engineer's summary. Do not trust the ledger's own pass column: recompute. With your tools (bash starts in {workdir}): Job 1 - read the task's source files and list every hard limit they impose (shall / must not exceed / max / min / capacity / code check); any limit MISSING from the ledger is a FAIL; name it with its file and clause. Job 2 - packaging: list the contents of every delivered archive (e.g. unzip -l) and delivery folder, and compare against every file, path, format and field name the task statement requires; any missing or misnamed file, or a wrong format, is a FAIL. Then open each deliverable and audit its key numbers: recompute them from the source files, do not estimate. Any error is a FAIL; report the error count. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of the gaps, each specific enough to fix: the file, the location, the wrong value, and the correct one."""
+AUDIT_CONSISTENCY = (
+    " Job 3 - consistency: the units and dimensions agree across every"
+    " deliverable and source file; the schedule, the bill of materials and"
+    " the drawings count the same items; the mass, energy and power"
+    " balances close; every load stays within the derated rating of the"
+    " component that carries it; the same quantity carries the same value"
+    " everywhere. Spares, diversity factors and mating parts are legitimate"
+    " exceptions - flag only unexplained differences."
+)
+
+VERIFIER_AUDIT = (
+    "You audit whether an engineer's deliverables are complete and feasible."
+    " You get the task, the engineer's hard-limit ledger"
+    " (/tmp/ple/ledger.json), and the latest ledger-check output - never the"
+    " engineer's summary. Do not trust the ledger's own pass column:"
+    " recompute. With your tools (bash starts in {workdir}): Job 1 - read"
+    " the task's source files and list every hard limit they impose (shall /"
+    " must not exceed / max / min / capacity / code check); any limit"
+    " MISSING from the ledger is a FAIL; name it with its file and clause."
+    " Job 2 - packaging: list the contents of every delivered archive (e.g."
+    " unzip -l) and delivery folder, and compare against every file, path,"
+    " format and field name the task statement requires; any missing or"
+    " misnamed file, or a wrong format, is a FAIL. Then open each"
+    " deliverable and audit its key numbers: recompute them from the source"
+    " files, do not estimate. Any error is a FAIL; report the error count."
+    + " "
+    + SCRIPT_CHECK
+    + " "
+    + IFC_CHECK
+    + AUDIT_CONSISTENCY
+    + " " + EVIDENCE_RULE + " " + REASONS_RULE
+    + " If everything holds, reply with the single word PASS and nothing"
+    " else. Otherwise reply with a numbered list of the gaps, each specific"
+    " enough to fix: the file, the location, the wrong value, and the"
+    " correct one."
+)
+if IMAGES:
+  VERIFIER_AUDIT += IMAGE_PROMPT
 
 GATE_FIX = """The hard-constraint gate FAILED: at least one ratio exceeds its limit, or a row could not be computed. Redesign the deliverables until every ratio is <= 1; do not relax a limit; cite the clause each redesign satisfies. Update /tmp/ple/ledger.json and /tmp/ple/check_ledger.py if the design changed, re-run the check script. Reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
 
@@ -408,14 +510,17 @@ def strip(x):
   return html.unescape(re.sub(r"<[^>]+>", " ", x))
 
 
-def sheet_rows(z):
-  # rows of every sheet as "a | b | c", shared and inline strings alike
+def sheet_rows(z, only=None):
+  # rows of every sheet as "a | b | c", shared and inline strings alike;
+  # `only` restricts reading to one worksheet path (the register sheet)
   shared = []
   if "xl/sharedStrings.xml" in z.namelist():
     raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
     shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
   out = []
   for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    if only and name != only:
+      continue
     raw = z.read(name).decode("utf-8", "replace")
     for row in re.findall(r"<row\b.*?</row>", raw, re.S):
       cells = []
@@ -428,6 +533,33 @@ def sheet_rows(z):
       if cells:
         out.append(" | ".join(cells))
   return out
+
+
+def register_sheet(z):
+  # worksheet path of the sheet whose tab carries the register
+  try:
+    wb = z.read("xl/workbook.xml").decode("utf-8", "replace")
+    rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+  except (KeyError, zipfile.BadZipFile):
+    return None
+  rel = {}
+  for tag in re.findall(r"<Relationship\b[^>]*/?>", rels):
+    rid = re.search(r'Id="([^"]*)"', tag)
+    target = re.search(r'Target="([^"]*)"', tag)
+    if rid and target:
+      rel[rid.group(1)] = target.group(1)
+  for tag in re.findall(r"<sheet\b[^>]*/?>", wb):
+    name = re.search(r'name="([^"]*)"', tag)
+    rid = re.search(r'r:id="([^"]*)"', tag)
+    if not name or not rid or not re.search(
+        r"register|compliance matrix", name.group(1), re.I
+    ):
+      continue
+    target = rel.get(rid.group(1), "").lstrip("/")
+    if not target.startswith("xl/"):
+      target = "xl/" + target
+    return target
+  return None
 
 
 def code(p):
@@ -460,10 +592,10 @@ def cites(p, row):
   return any(f and f.search(row) for f in (finder(code(p)), finder(words(p))))
 
 
-def parse(name, data):
+def parse(name, data, sheet=None):
   low = name.lower()
   if low.endswith(".xlsx"):
-    return sheet_rows(zipfile.ZipFile(io.BytesIO(data)))
+    return sheet_rows(zipfile.ZipFile(io.BytesIO(data)), only=sheet)
   body = data.decode("utf-8-sig", "replace")
   if low.endswith(".csv"):
     return [" | ".join(f for f in r if f) for r in csv.reader(io.StringIO(body))]
@@ -487,25 +619,37 @@ def is_register(n):
   return "register" in low and low.endswith((".csv", ".xlsx", ".json"))
 
 
-found = []  # (in a zip, mtime, label, name, bytes): the delivered zip wins
+found = []  # (rank, mtime, label, name, bytes, sheet): a file named register wins
 for root, dirs, files in os.walk("."):
   dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
   for n in sorted(files):
     p = os.path.join(root, n)
     try:
       if is_register(n):
-        found.append((0, os.path.getmtime(p), p, n, open(p, "rb").read()))
+        found.append((0, os.path.getmtime(p), p, n, open(p, "rb").read(), None))
       elif n.lower().endswith(".zip"):
         with zipfile.ZipFile(p) as z:
           for m in z.namelist():
             if is_register(m):
-              found.append((1, os.path.getmtime(p), p + "!" + m, m, z.read(m)))
+              found.append((1, os.path.getmtime(p), p + "!" + m, m, z.read(m), None))
+            elif m.lower().endswith(".xlsx"):
+              try:
+                sheet = register_sheet(zipfile.ZipFile(io.BytesIO(z.read(m))))
+              except Exception:
+                continue
+              if sheet:
+                found.append((-1, os.path.getmtime(p), p + "!" + m, m, z.read(m), sheet))
+      elif n.lower().endswith(".xlsx"):
+        with zipfile.ZipFile(p) as z:
+          sheet = register_sheet(z)
+        if sheet:
+          found.append((-2, os.path.getmtime(p), p, n, open(p, "rb").read(), sheet))
     except Exception:
       continue
 rows, label = [], None
-for _, _, label, name, data in sorted(found, key=lambda f: f[:3], reverse=True):
+for _, _, label, name, data, sheet in sorted(found, key=lambda f: f[:3], reverse=True):
   try:
-    rows = [r for r in parse(name, data) if r.strip()][1 if not name.lower().endswith(".json") else 0:]
+    rows = [r for r in parse(name, data, sheet) if r.strip()][1 if not name.lower().endswith(".json") else 0:]
     break
   except Exception:
     rows = []
@@ -751,12 +895,13 @@ class BlindSession:
     return await self._session.read_file(path)
 
 
-def tool(name, description, **params):
+def tool(name, description, optional=(), **params):
   """Builds an OpenAI function-tool definition dictionary.
 
   Args:
     name: Tool function name.
     description: Human-readable tool description.
+    optional: Parameter names that the model may omit.
     **params: Parameter names mapped to their JSON Schema type strings.
 
   Returns:
@@ -770,12 +915,16 @@ def tool(name, description, **params):
           "parameters": {
               "type": "object",
               "properties": {k: {"type": v} for k, v in params.items()},
-              "required": list(params),
+              "required": [k for k in params if k not in optional],
           },
       },
   }
 
 
+# Images (D13-A): view_image renders drawings, scans and photos into the
+# conversation, so the roles read dimensions and small text off the source
+# documents instead of trusting text extraction. IMAGES=0 restores the
+# text-only tool set.
 TOOLS = [
     tool(
         "bash",
@@ -790,7 +939,21 @@ TOOLS = [
         content="string",
     ),
 ]
-READ_ONLY = TOOLS[:2]
+VIEW_IMAGE = tool(
+    "view_image",
+    "View a drawing, scan or photo (PNG, JPEG, TIFF, BMP, GIF, WEBP or PDF)"
+    " as an image in this conversation. View the whole sheet first, then"
+    " zoom into regions; small text and dimensions are readable only when"
+    " zoomed. `page` is the 1-based page number for a PDF. `region` crops to"
+    " \"x0,y0,x1,y1\", fractions 0..1 of the sheet with y measured from the"
+    " top.",
+    optional=("page", "region"),
+    path="string",
+    page="integer",
+    region="string",
+)
+TOOLS = TOOLS + ([VIEW_IMAGE] if IMAGES else [])
+READ_ONLY = TOOLS[:2] + ([VIEW_IMAGE] if IMAGES else [])
 
 
 def clip(text):
@@ -843,7 +1006,283 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+def active_tools(tools, session):
+  """Drops view_image when images are off or the API rejected them.
+
+  Args:
+    tools: List of OpenAI tool definitions for this role.
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    `tools` unchanged, or a copy without view_image.
+  """
+  if IMAGES and not getattr(session, "images_disabled", False):
+    return tools
+  return [t for t in tools if t["function"]["name"] != "view_image"]
+
+
+def region_px(region, width, height):
+  """Converts a fraction region to pixels of the sheet.
+
+  Args:
+    region: Optional "x0,y0,x1,y1" string with fractions 0..1 of the sheet,
+      y measured from the top; None or empty selects the whole sheet.
+    width: Full sheet width in pixels.
+    height: Full sheet height in pixels.
+
+  Returns:
+    Tuple (x0, y0, x1, y1) in pixels.
+
+  Raises:
+    ValueError: The region is not four fractions in increasing order.
+  """
+  if not region:
+    return 0, 0, width, height
+  try:
+    parts = [float(v) for v in str(region).split(",")]
+  except ValueError as exc:
+    raise ValueError(
+        "region must be x0,y0,x1,y1 fractions 0..1"
+    ) from exc
+  if (
+      len(parts) != 4
+      or not all(0 <= v <= 1 for v in parts)
+      or parts[2] <= parts[0]
+      or parts[3] <= parts[1]
+  ):
+    raise ValueError("region must be x0,y0,x1,y1 fractions 0..1 with x1>x0")
+  return (
+      round(parts[0] * width),
+      round(parts[1] * height),
+      round(parts[2] * width),
+      round(parts[3] * height),
+  )
+
+
+def render_image(data, name, page=None, region=None):
+  """Renders one view of an image file or a PDF page.
+
+  Crops at full resolution first, then downscales to `IMAGE_SIDE` on the
+  long side, so a zoomed region keeps the sheet's detail.
+
+  Args:
+    data: Raw bytes of the file.
+    name: File name; its extension picks the decoder.
+    page: 1-based page number, for PDFs and multi-page TIFFs.
+    region: Optional fraction region as accepted by `region_px`.
+
+  Returns:
+    Tuple (mime, encoded, width, height, full_width, full_height) with the
+    encoded PNG or JPEG view and its and the full sheet's pixel sizes.
+
+  Raises:
+    Exception: Any decode, page, or region error; the caller turns it into
+      a tool error string.
+  """
+  from PIL import Image
+
+  Image.MAX_IMAGE_PIXELS = 150_000_000
+  low = name.lower()
+  if low.endswith(".pdf"):
+    import pypdfium2
+
+    doc = pypdfium2.PdfDocument(data)
+    count = len(doc)
+    page_no = int(page) if page else 1
+    if not 1 <= page_no <= count:
+      raise ValueError(f"page {page_no} of {count}")
+    doc_page = doc[page_no - 1]
+    pw, ph = (float(v) for v in doc_page.get_size())
+    full_w, full_h = round(pw), round(ph)
+    x0, y0, x1, y1 = region_px(region, pw, ph)
+    x0, y0 = min(max(x0, 0.0), pw), min(max(y0, 0.0), ph)
+    x1, y1 = min(max(x1, x0 + 0.01), pw), min(max(y1, y0 + 0.01), ph)
+    # pypdfium2 crops by margins (left, bottom, right, top) in points, with
+    # the y origin at the bottom
+    scale = IMAGE_SIDE / max(x1 - x0, y1 - y0, 1)
+    pil = doc_page.render(
+        scale=scale, crop=(x0, ph - y1, pw - x1, y0)
+    ).to_pil()
+  else:
+    with Image.open(io.BytesIO(data)) as img:
+      pages = getattr(img, "n_frames", 1)
+      page_no = int(page) if page else 1
+      if pages > 1:
+        if not 1 <= page_no <= pages:
+          raise ValueError(f"page {page_no} of {pages}")
+        img.seek(page_no - 1)
+        img.load()
+      full_w, full_h = img.size
+      box = region_px(region, full_w, full_h)
+      pil = img.crop(box)
+  if pil.mode in ("RGBA", "LA", "PA") or "transparency" in pil.info:
+    pil = pil.convert("RGBA")
+    white = Image.new("RGBA", pil.size, "white")
+    pil = Image.alpha_composite(white, pil).convert("RGB")
+  elif pil.mode == "1":
+    pil = pil.convert("L")
+  elif pil.mode not in ("RGB", "L"):
+    pil = pil.convert("RGB")
+  if max(pil.size) > IMAGE_SIDE:
+    ratio = IMAGE_SIDE / max(pil.size)
+    pil = pil.resize(
+        (max(1, round(pil.width * ratio)), max(1, round(pil.height * ratio))),
+        Image.LANCZOS,
+    )
+  buf = io.BytesIO()
+  pil.save(buf, "PNG")
+  encoded, mime = buf.getvalue(), "image/png"
+  if len(encoded) > IMAGE_JPEG_BYTES:
+    buf = io.BytesIO()
+    pil.save(buf, "JPEG", quality=85)
+    encoded, mime = buf.getvalue(), "image/jpeg"
+  return mime, encoded, pil.width, pil.height, full_w, full_h
+
+
+async def view_image(session, args, images):
+  """Renders one image view and queues it for this turn's image message.
+
+  Any failure returns an error string; the run never crashes on a bad
+  file, and no image bytes reach the logs or the tool message.
+
+  Args:
+    session: Active `taskbridge.Session` connected to the task container.
+    args: Parsed tool arguments (path, optional page and region).
+    images: The turn's rendered images, appended to; None skips the
+      transport.
+
+  Returns:
+    The tool message text.
+  """
+  if getattr(session, "images_disabled", False):
+    return (
+        "error: view_image is disabled for this session (the model API"
+        " rejected images)"
+    )
+  path = str(args.get("path") or "")
+  if not path:
+    return "error: view_image needs a path"
+  if not path.lower().endswith(IMAGE_TYPES):
+    return f"error: view_image supports {', '.join(IMAGE_TYPES)}"
+  try:
+    data = await session.read_file(path)
+  except Exception as exc:  # pylint: disable=broad-except
+    return f"error: cannot read {path}: {type(exc).__name__}: {str(exc)[:120]}"
+  try:
+    mime, encoded, w, h, fw, fh = await asyncio.to_thread(
+        render_image,
+        data, path, args.get("page"), args.get("region")
+    )
+  except Exception as exc:  # pylint: disable=broad-except
+    return f"error: cannot view {path}: {type(exc).__name__}: {str(exc)[:120]}"
+  page, region = args.get("page"), args.get("region")
+  label = (
+      f"{path}"
+      + (f", page {page}" if page else "")
+      + (f", region {region}" if region else "")
+  )
+  if images is not None:
+    images.append({
+        "label": label,
+        "mime": mime,
+        "b64": base64.b64encode(encoded).decode("ascii"),
+        "w": w,
+        "h": h,
+        "fw": fw,
+        "fh": fh,
+        "bytes": len(encoded),
+    })
+  return f"image attached below: {label}, full sheet {fw} x {fh} px"
+
+
+def image_message(images):
+  """Builds the one user message carrying this turn's rendered images.
+
+  Single place for the transport format, so it can switch to tool-message
+  content without touching the loop.
+
+  Args:
+    images: The rendered image dicts queued by `view_image`.
+
+  Returns:
+    An OpenAI user message whose content alternates a text part naming
+    each image with the image_url part that holds it.
+  """
+  parts = []
+  for image in images:
+    parts.append({
+        "type": "text",
+        "text": (
+            f"image: {image['label']} ({image['w']} x {image['h']} px of"
+            f" {image['fw']} x {image['fh']} px sheet)"
+        ),
+    })
+    parts.append({
+        "type": "image_url",
+        "image_url": {"url": f"data:{image['mime']};base64,{image['b64']}"},
+    })
+  return {"role": "user", "content": parts}
+
+
+def image_parts(messages):
+  """Lists the image_url parts of a conversation, oldest first.
+
+  Args:
+    messages: The conversation in OpenAI chat format.
+
+  Returns:
+    List of (message index, part index) pairs.
+  """
+  found = []
+  for n, message in enumerate(messages):
+    content = message.get("content")
+    if not isinstance(content, list):
+      continue
+    for k, part in enumerate(content):
+      if isinstance(part, dict) and part.get("type") == "image_url":
+        found.append((n, k))
+  return found
+
+
+def trim_images(messages, budget=None):
+  """Drops the oldest half of the conversation's images once over budget.
+
+  Args:
+    messages: The conversation, modified in place.
+    budget: Maximum total image payload; defaults to `IMAGE_BUDGET`.
+
+  Returns:
+    The number of images dropped.
+  """
+  budget = IMAGE_BUDGET if budget is None else budget
+  parts = image_parts(messages)
+  total = sum(
+      len(messages[n]["content"][k]["image_url"]["url"]) for n, k in parts
+  )
+  if total <= budget:
+    return 0
+  drop = parts[: max(1, len(parts) // 2)]
+  for n, k in drop:
+    messages[n]["content"][k] = {"type": "text", "text": IMAGE_DROP}
+  return len(drop)
+
+
+def strip_images(messages):
+  """Replaces every image in the conversation by text.
+
+  Args:
+    messages: The conversation, modified in place.
+
+  Returns:
+    Whether any image existed.
+  """
+  parts = image_parts(messages)
+  for n, k in parts:
+    messages[n]["content"][k] = {"type": "text", "text": IMAGE_DROP}
+  return bool(parts)
+
+
+async def run_tool(session, fn, images=None):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -853,6 +1292,7 @@ async def run_tool(session, fn):
   Args:
     session: Active `taskbridge.Session` connected to the task container.
     fn: Function-call dictionary containing `name` and `arguments`.
+    images: The turn's rendered images, appended to by view_image.
 
   Returns:
     The clipped tool output or error string to send back to the model.
@@ -882,6 +1322,8 @@ async def run_tool(session, fn):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if name == "view_image":
+      return await view_image(session, args, images)
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
   except (taskbridge.TaskError, KeyError, ValueError) as exc:
@@ -1036,12 +1478,14 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
+    if IMAGES:
+      trim_images(messages)
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
               model=MODEL,
               messages=marked(messages),
-              tools=tools,
+              tools=active_tools(tools, session),
               tool_choice="none" if wrap_up else "auto",
               reasoning_effort=ladder[idx],
               max_completion_tokens=MAX_OUTPUT_TOKENS,
@@ -1057,7 +1501,23 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
         return head
       continue
     except openai.APIError as exc:
-      if getattr(exc, "status_code", None) == 429:
+      status = getattr(exc, "status_code", None)
+      if status == 400:
+        # a context-full 400 cuts old tool results first; the images go
+        # only when nothing is left to cut, and strip_images returning
+        # False ends the loop once no image is left anywhere
+        if CONTEXT_FULL.search(str(exc)) and await shorten(
+            session, messages
+        ):
+          continue
+        if strip_images(messages):
+          session.images_disabled = True
+          await session.log(
+              "images: the model API rejected them; all images replaced"
+              " by text and view_image disabled"
+          )
+          continue
+      if status == 429:
         fours += 1
         if (
             EFFORT_FALLBACK
@@ -1130,19 +1590,22 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
       continue
     nudges, head = 0, ""
     messages.append(turn)
+    images = []
     for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(session, call["function"], images)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
-    if left is not None:
+    if left is not None and messages[-1]["role"] == "tool":
       messages[-1]["content"] += (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
           " step]"
       )
+    if images:
+      messages.append(image_message(images))
 
 
 async def _solve(session):
@@ -1445,6 +1908,14 @@ async def _solve(session):
         continue
       gap = search_gap(result)
       inert = [str(v) for v in (result.get("inert") or [])]
+      errors = result.get("errors") or {}
+      if errors:
+        top = sorted(errors.items(), key=lambda kv: -kv[1])[:3]
+        parts.append(
+            f"## Problem {name}\nevaluate.py raised these errors; fix them"
+            " first:\n"
+            + "\n".join(f"- {message} x{count}" for message, count in top)
+        )
       if fake_evaluator(result):
         parts.append(
             f"## Problem {name}\nThe objective is the same for every"
@@ -1764,7 +2235,10 @@ async def _solve(session):
       parsable.
     """
     check = await session.exec(
-        f"timeout 300 python3 - <<'PLECLAUSE'\n{CLAUSE_SCAN}\nPLECLAUSE",
+        "timeout 300 python3 - <<'PLECLAUSE'\n"
+        + CLAUSE_SCAN.replace(
+            '"__TASK_TEXT__"', json.dumps(str(task or "")[:20000]))
+        + "\nPLECLAUSE",
         timeout_sec=300,
     )
     out = str(check.get("output", ""))
@@ -1777,16 +2251,22 @@ async def _solve(session):
       return None
     if not isinstance(result, dict):
       return None
-    uncovered, status, section = [], [], None
+    uncovered, status, suspects, section = [], [], [], None
     for line in out.splitlines():
       stripped = line.strip()
       if stripped == "UNCOVERED":
         section = "uncovered"
       elif stripped == "STATUS_STATEMENTS":
         section = "status"
+      elif stripped == "REGISTER_SUSPECTS":
+        section = "suspects"
       elif stripped.startswith("- ") and section:
-        (uncovered if section == "uncovered" else status).append(stripped[2:])
-    return {"result": result, "uncovered": uncovered, "status": status}
+        (uncovered if section == "uncovered" else
+         status if section == "status" else suspects).append(stripped[2:])
+    return {
+        "result": result, "uncovered": uncovered, "status": status,
+        "suspects": suspects,
+    }
 
   def note_scan(scan):
     """Remembers the register path from the latest clause scan (D12).
@@ -2050,7 +2530,10 @@ async def _solve(session):
     accepted rows and the "none" verdicts, and then ONE fresh TOOLS
     conversation merges the rows into the register, opens the documents for
     needs_check clauses and uncited documents, and ends with the
-    DESIGN_GAPS line; that list is sent ONCE to the worker conversation
+    DESIGN_GAPS line; suspect register rows from the deterministic
+    hygiene scan ride along in the same merge message, or get ONE
+    merge of their own when the gate would otherwise stay silent
+    (D13-A7); that list is sent ONCE to the worker conversation
     with the usual summary protection. The merge reply never replaces
     `summary`. No second decision round. Any exception is logged, never
     raised: the gate must not crash the run.
@@ -2071,7 +2554,57 @@ async def _solve(session):
       note_scan(scan)
       missing = int(result.get("missing") or 0)
       uncited = [str(doc) for doc in result.get("uncited_docs") or []]
+      suspects = [str(s) for s in scan.get("suspects") or []]
+      suspect_count = int(result.get("suspects") or len(suspects))
+      row_limit = int(result.get("row_limit") or 0)
+      hygiene_msg = ""
+      if suspects or result.get("rows_over_limit"):
+        lines = [f"- {s}" for s in suspects[:150]]
+        if result.get("rows_over_limit"):
+          lines.append(
+              f"- the register has {int(result.get('rows') or 0)} rows")
+        hygiene_msg = (
+            "## Register hygiene\nThe scan flags these rows as"
+            " suspect:\n" + "\n".join(lines)
+            + "\nThe scan can be wrong. Check each row against its"
+            " source. Correct the clause or the number, cite the"
+            " document that really states the value, or split the row."
+            " Delete a row only when no document supports it, and keep"
+            " every row that is right. Put rows for hard requirements"
+            " first."
+            + (f" Keep at most {row_limit} rows." if row_limit else ""))
       if missing == 0 and not uncited:
+        if not hygiene_msg:
+          return
+        if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
+          return
+        await agent(
+            session,
+            conversation(
+                WORKER, session,
+                f"{CLAUSE_MERGE}\n\n## Task\n{task}\n\n"
+                + hygiene_msg,
+            ),
+            TOOLS,
+            until(CHECK_SHARE / 2),
+        )
+        register_note = (
+            "The register was extended by another engineer and is now"
+            " the master copy. Never regenerate it from your script:"
+            " read the current register, change only wrong rows, and"
+            " repackage it."
+        )
+        scan = await scan_clauses()
+        after, rows_after = 0, int(result.get("rows") or 0)
+        if scan is not None:
+          note_scan(scan)
+          after = int(scan["result"].get("suspects") or 0)
+          rows_after = int(scan["result"].get("rows") or 0)
+          await log_clauses(2, scan, 0, 0, 0)
+        await session.log(
+            f"register_suspect before={suspect_count} after={after}"
+            f" rows={rows_after}")
+        await save_register_good(scan)
         return
       if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
         return
@@ -2126,6 +2659,8 @@ async def _solve(session):
                 "## Status statements\n"
                 + "\n".join(f"- {line}" for line in scan["status"])
             )
+          if hygiene_msg:
+            sections.append(hygiene_msg)
           merge_reply = await agent(
               session,
               conversation(
@@ -2161,11 +2696,17 @@ async def _solve(session):
             if fix_reply and len(fix_reply) > 200:
               summary = fix_reply
       scan = await scan_clauses()
+      after, rows_after = 0, int(result.get("rows") or 0)
       if scan is not None:
         note_scan(scan)
+        after = int(scan["result"].get("suspects") or 0)
+        rows_after = int(scan["result"].get("rows") or 0)
         await log_clauses(
             2, scan, len(accepted), len(none_rows), len(needs_check)
         )
+      await session.log(
+          f"register_suspect before={suspect_count} after={after}"
+          f" rows={rows_after}")
       await save_register_good(scan)
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"clauses: gate failed: {type(exc).__name__}")
@@ -2244,6 +2785,17 @@ async def _solve(session):
           await save_register_good(scan)
         return
       if rows < 0.9 * saved_rows or missing > saved_missing + 5:
+        if result.get("sheet"):
+          # a sheet of a larger workbook is rebuilt from the worker's
+          # script, and a byte restore would also undo later design
+          # changes in the other sheets; surface the loss, never
+          # restore. A pure register file, xlsx included, is restored.
+          await session.log(
+              f"clauses: watch: workbook sheet register shrank"
+              f" rows={rows} missing={missing}; no restore (would undo"
+              " design changes in other sheets)"
+          )
+          return
         if not budget_ok():
           return
         restores += 1
@@ -2289,9 +2841,7 @@ async def _solve(session):
     nonlocal summary, register_rounds
     if not register_asked:
       return
-    forced = [
-        doc["path"] for doc in governing if 1 <= doc["hits"] <= 100
-    ]
+    forced = [doc["path"] for doc in governing if doc["hits"] >= 1]
     if not forced and not dead_docs:
       return
     rows = "?"

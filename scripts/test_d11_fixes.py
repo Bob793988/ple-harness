@@ -565,7 +565,7 @@ def case_5():
     async def usage(self, *args):
       pass
 
-  async def run_tool(session, function):
+  async def run_tool(session, function, images=None):
     return "[]"
 
   harness.run_tool = run_tool
