@@ -396,9 +396,23 @@ ANCHOR_ARBITER = """You arbitrate a disagreement about analysis quantities. You 
 # Reviewer gate (D13-B): a blind reviewer lists checkable claims from the
 # written deliverables, with exact quotes; harness code verifies each quote
 # against the documents before the worker is asked to confirm the claims.
-REVIEWER = """You review an engineer's written deliverables. You get the task; read the deliverable files it names and the source documents with your tools (bash starts in {workdir}); never read /tmp/ple or any output folder - those hold the engineer's internal files. List at most 25 claims the deliverables make that a reviewer could check in the documents: numbers, computed results, stated compliance, stated quantities. Reply with ONLY a JSON list, one object per claim: [{"n": <1-based integer>, "item": "<the claim, one line>", "doc": "<the source document or task file the claim rests on>", "quote": "<the exact words, at least 8, copied from that document or the task>", "numbers": [<the numbers the deliverable must carry for this claim>]}]. Only claims a deliverable actually makes; copy every quote exactly, never paraphrase; fewer strong items beat many weak ones. Do not create or change any file."""
+REVIEWER = """You prepare the marking sheet an expert reviewer would use for this task. You see the task and its
+source files, never the engineer's work. With your tools (bash starts in {workdir}) read the source
+files; never read /tmp/ple or any output folder. List at most 25 items, the most decisive first:
+everything the task explicitly asks for; every contradiction, outdated value, missing input or
+unsupported claim in the sources that a careful engineer must notice; every number a correct answer
+must state, computed by you with code; every decision or recommendation it must take. Reply with
+ONLY a JSON list, one object per item: {"n": <integer>, "item": "<what a correct answer states>",
+"doc": "<path of the source document, or TASK>", "quote": "<verbatim text from that document, at
+most 200 characters>", "numbers": [<values a correct answer states>]}. Do not invent evidence. Do
+not create or change any file."""
 
-REVIEW_ASK = """An independent reviewer read the task's source documents and your deliverables, and listed the claims below that your deliverables must stand on. For each numbered item, update the deliverables if needed, then reply with one line per item: "<n>: COVERED" when a deliverable already carries the claim with its numbers, "<n>: FIXED" when you changed a deliverable so it now carries them, or "<n>: REJECTED" plus the reason in one line when the claim is wrong. After the per-item lines, reply with the complete updated summary of all deliverables, in the same format as your previous summary."""
+REVIEW_ASK = """An independent reviewer who has not seen your work expects the points below. The reviewer can be
+wrong: check each one against its source before you act. Correct or complete the deliverables where
+a point is right and missing; do not pad, and keep the format the task asks for. For each n reply
+with one line: "<n>: COVERED <file and location>", "<n>: FIXED <file and location>" or
+"<n>: REJECTED <reason with its source>". After these lines, reply with the complete updated summary
+of all deliverables, in the same format as your previous summary."""
 
 REVIEW_REASK = """The reviewer gate is missing answers. Every numbered item below still needs a line "<n>: COVERED", "<n>: FIXED" or "<n>: REJECTED" with the reason; a COVERED or FIXED item whose numbers appear nowhere in the deliverables or the summary counts as unanswered too. Reply with the per-item lines and the complete updated summary of all deliverables, in the same format as your previous summary."""
 
@@ -796,10 +810,15 @@ print("REVIEW_VERIFY=" + json.dumps({"items": out}))
 # occur in the deliverable files or the summary. Numbers compare within
 # 0.5% after thousands separators are stripped.
 REVIEW_NUMSCAN = r"""
-import html, json, os, re, subprocess, sys, zipfile
+import html, io, json, os, re, subprocess, sys, zipfile
 
 required = __NUMBERS__
 texts = [__TEXT__]
+marker = __MARKER__
+try:
+  mark_time = os.path.getmtime(marker) if marker else None
+except OSError:
+  mark_time = None
 
 SKIP_DIRS = ("templates",)
 CAP_FILES, CAP_BYTES, CAP_TEXT = 300, 2000000, 200000
@@ -828,6 +847,28 @@ def sheet_rows(z):
       if cells:
         out.append(" | ".join(cells))
   return out
+
+
+def member_text(z, name):
+  low = name.lower()
+  if low.endswith((".md", ".txt", ".yaml", ".yml", ".json", ".csv")):
+    return z.read(name).decode("utf-8", "replace")
+  if low.endswith(".pdf"):
+    try:
+      import pypdfium2
+      doc = pypdfium2.PdfDocument(z.read(name))
+      return "\n".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    except Exception:
+      return None
+  if low.endswith(".docx"):
+    x = z.read(name).decode("utf-8", "replace")
+    return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
+  if low.endswith(".xlsx"):
+    try:
+      return "\n".join(sheet_rows(zipfile.ZipFile(io.BytesIO(z.read(name)))))
+    except Exception:
+      return None
+  return None
 
 
 def text(p):
@@ -865,6 +906,18 @@ for root, dirs, files in os.walk("."):
     try:
       if os.path.getsize(p) > CAP_BYTES:
         continue
+      if mark_time is not None and os.path.getmtime(p) <= mark_time:
+        continue
+      if p.lower().endswith(".zip"):
+        with zipfile.ZipFile(p) as z:
+          for name in z.namelist():
+            if seen >= CAP_FILES:
+              break
+            body = member_text(z, name)
+            if body:
+              seen += 1
+              texts.append(body[:CAP_TEXT])
+        continue
       body = text(p)
     except Exception:
       continue
@@ -889,6 +942,28 @@ for n in required:
 print("REVIEW_NUMBERS=" + json.dumps(
     {"found": found, "missing": [n for n in required if n not in found]}))
 """
+
+REVIEW_VERDICT_LINE = re.compile(
+    r"\s*\d+\s*[:.\-]\s*(COVERED|FIXED|REJECTED)\b", re.I)
+
+
+def strip_review_verdicts(text):
+  """Removes the per-item verdict lines from a reviewer-gate reply.
+
+  The verdict lines are parsed separately; the remaining text is the
+  worker's updated summary, or noise when nothing is left.
+
+  Args:
+    text: The raw reply carrying verdict lines and possibly a summary.
+
+  Returns:
+    The reply without verdict lines, stripped.
+  """
+  kept = [
+      line for line in str(text or "").splitlines()
+      if not REVIEW_VERDICT_LINE.match(line)
+  ]
+  return "\n".join(kept).strip()
 
 # Package check (D8): log-only. Lists the workdir tree plus every zip's
 # contents and reports which expected deliverable filenames are absent. The
@@ -1836,6 +1911,15 @@ async def _solve(session):
     The final summary message from the worker.
   """
   total = session.time_left()
+
+  # Reviewer number-scan marker: only deliverables written after this point
+  # count as delivered
+  marker_path = None
+  try:
+    await session.write_file("/tmp/ple/started", "")
+    marker_path = "/tmp/ple/started"
+  except Exception:  # pylint: disable=broad-except
+    marker_path = None
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.
@@ -3452,13 +3536,25 @@ async def _solve(session):
         item, doc = str(entry.get("item") or ""), str(entry.get("doc") or "")
         quote = str(entry.get("quote") or "")
         raw = entry.get("numbers")
-        numbers = (
-            [v if isinstance(v, int) and not isinstance(v, bool)
-             else float(v) for v in raw
-             if isinstance(v, (int, float)) and not isinstance(v, bool)
-             and math.isfinite(float(v))]
-            if isinstance(raw, list) else []
-        )
+        numbers = []
+        if isinstance(raw, list):
+          for v in raw:
+            if isinstance(v, bool):
+              continue
+            if isinstance(v, (int, float)):
+              f = float(v)
+              if math.isfinite(f):
+                numbers.append(v if isinstance(v, int) else f)
+            elif isinstance(v, str):
+              m = re.search(r"-?\d[\d,]*(?:\.\d+)?", v)
+              if not m:
+                continue
+              body = m.group(0).replace(",", "")
+              try:
+                numbers.append(
+                    int(body) if re.fullmatch(r"-?\d+", body) else float(body))
+              except ValueError:
+                continue
         if item and doc and quote:
           items.append({
               "n": n, "item": item, "doc": doc, "quote": quote,
@@ -3524,6 +3620,9 @@ async def _solve(session):
         )
         if m:
           verdicts[int(m.group(1))] = m.group(2).upper()
+      residue = strip_review_verdicts(verdict)
+      if len(residue) > 200:
+        summary = residue
       required = []
       for item in kept:
         if (
@@ -3538,6 +3637,7 @@ async def _solve(session):
             + REVIEW_NUMSCAN.replace(
                 "__NUMBERS__", json.dumps(required)
             ).replace("__TEXT__", json.dumps((summary or "")[-20000:]))
+            .replace("__MARKER__", json.dumps(marker_path))
             + "\nPLEREVN",
             timeout_sec=300,
         )
@@ -3569,8 +3669,11 @@ async def _solve(session):
       )
       # Final-message protection: the verdict list and a short re-ask reply
       # must never overwrite a real summary
-      if fix_reply and len(fix_reply) > 200:
-        summary = fix_reply
+      residue = strip_review_verdicts(fix_reply)
+      if residue != str(fix_reply or ""):
+        session.final_message = residue
+      if residue and len(residue) > 200:
+        summary = residue
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"review: failed: {type(exc).__name__}")
 

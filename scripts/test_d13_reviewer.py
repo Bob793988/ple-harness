@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import zipfile
 
 os.environ.setdefault("MODEL_NAME", "test-model")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -101,8 +102,8 @@ WIND_QUOTE = "The design wind speed shall not exceed 40 m/s"
 COST_QUOTE = "The total project cost is 1,234.5 thousand USD"
 TASK_QUOTE = "Deliver the least-cost design as `design.pdf`"
 
-REVIEWER_MARK = "You review an engineer's written deliverables"
-ASK_MARK = "An independent reviewer read the task's source documents"
+REVIEWER_MARK = "You prepare the marking sheet"
+ASK_MARK = "An independent reviewer who has not seen your work expects"
 REASK_MARK = "The reviewer gate is missing answers"
 
 
@@ -231,7 +232,7 @@ class Stub:
         ITEM_WIND, ITEM_COST, ITEM_TASK)
     self.verdict_reply = verdict_reply
     self.reask_reply = reask_reply or (
-        "1: FIXED with a rebuilt section. " + "Detail " * 40)
+        "2: FIXED\nI rebuilt the section as asked. " + "Detail " * 40)
     self.calls = []
     self.reviewer_prompts = []
     self.ask_prompts = []
@@ -374,7 +375,7 @@ def case_reask():
           len(stub.reask_prompts) == 1 and "2. total cost 1234.5k"
           in stub.reask_prompts[0])
     check("3: the re-ask reply becomes the summary",
-          "rebuilt section" in (result or ""))
+          "rebuilt the section" in (result or "") and "2: FIXED" not in result)
 
     session = Session(scan_dir=scan_dir)
     stub = Stub(verdict_reply="2: COVERED")
@@ -487,7 +488,8 @@ def case_scripts():
 
     out = run(harness.REVIEW_NUMSCAN,
               __NUMBERS__=json.dumps([1234.5, 40, 1000, 0]),
-              __TEXT__=json.dumps("summary mentions 40 m/s"))
+              __TEXT__=json.dumps("summary mentions 40 m/s"),
+              __MARKER__="None")
     result = json.loads(
         out[out.rfind("REVIEW_NUMBERS=") + len("REVIEW_NUMBERS="):])
     check("5: a number with a thousands separator matches", 1234.5
@@ -495,6 +497,78 @@ def case_scripts():
     check("5: the summary text counts as a source", 40 in result["found"])
     check("5: the 0.5% tolerance holds", 1000 not in result["found"]
           and 0 in result["missing"])
+
+    (scan_dir / "output").mkdir(exist_ok=True)
+    old = scan_dir / "source_note.md"
+    old.write_text("The old criteria report states a span of 555 m.",
+                   encoding="utf-8")
+    os.utime(old, (1000000, 1000000))
+    marker = scan_dir / "started.marker"
+    marker.write_text("", encoding="utf-8")
+    with zipfile.ZipFile(scan_dir / "output" / "submission.zip", "w") as z:
+      z.writestr("summary.md", "The delivered design mass is 777 kg.")
+    out = run(harness.REVIEW_NUMSCAN,
+              __NUMBERS__=json.dumps([555, 777]),
+              __TEXT__=json.dumps(""),
+              __MARKER__=json.dumps(str(marker)))
+    result = json.loads(
+        out[out.rfind("REVIEW_NUMBERS=") + len("REVIEW_NUMBERS="):])
+    check("6: a number only in a source file is reported missing",
+          555 in result["missing"])
+    check("6: a number inside output/submission.zip is found",
+          777 in result["found"])
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def case_string_numbers():
+  """Fix 8 (R8): numbers arriving as strings are kept."""
+  if not D13B_READY:
+    check("7: the reviewer gate exists in the harness", False)
+    return
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix="ple_d13n_"))
+  try:
+    scan_dir = build_scan_dir(tmp / "scan")
+    str_item = {
+        "n": 1, "item": "wind speed and cost", "doc": "spec.md",
+        "quote": WIND_QUOTE, "numbers": ["40", "1,234.5", "3.2 kV"]}
+    session = Session(scan_dir=scan_dir)
+    stub = Stub(reviewer_reply=items_json(str_item),
+                verdict_reply="1: COVERED")
+    run_case(session, stub)
+    check("7: string numbers are parsed into the ask message",
+          stub.ask_prompts and "[40, 1234.5, 3.2]" in stub.ask_prompts[0])
+    check("7: a string number that exists nowhere fails the item", any(
+        "review: verdicts=1 failing=1" in line for line in session.logs))
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def case_verdict_summary():
+  """Fix 9 (R9): the summary behind the verdict lines is kept and cleaned."""
+  if not D13B_READY:
+    check("8: the reviewer gate exists in the harness", False)
+    return
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix="ple_d13v_"))
+  try:
+    scan_dir = build_scan_dir(tmp / "scan")
+    long_summary = "Updated summary of all deliverables. " + "Word " * 40
+    session = Session(scan_dir=scan_dir)
+    stub = Stub(
+        verdict_reply="1: COVERED\n2: COVERED\n3: COVERED\n" + long_summary)
+    result = run_case(session, stub)
+    check("8: a long summary after the verdict lines becomes the summary",
+          "Updated summary" in (result or "") and "1: COVERED" not in result)
+
+    session = Session(scan_dir=scan_dir)
+    stub = Stub(verdict_reply="1: COVERED\n3: COVERED",
+                reask_reply="2: FIXED\nI rebuilt the section as asked. "
+                            + "Detail " * 40)
+    result = run_case(session, stub)
+    check("8: the re-ask reply is cleaned before it becomes the summary",
+          "rebuilt the section" in (result or "") and "2: FIXED" not in result)
+    check("8: session.final_message carries no verdict lines either",
+          "2: FIXED" not in str(session.final_message or ""))
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -505,6 +579,8 @@ def main():
   case_reask()
   case_skips()
   case_scripts()
+  case_string_numbers()
+  case_verdict_summary()
   failed = [name for name, ok in RESULTS if not ok]
   for name, ok in RESULTS:
     print(("PASS" if ok else "FAIL") + f": {name}")
