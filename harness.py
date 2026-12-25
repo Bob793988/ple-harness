@@ -31,6 +31,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -156,6 +157,12 @@ ANCHORS = os.environ.get("ANCHORS", "1") == "1"
 # relative difference above this percent between the anchor and the blind
 # value is a conflict
 ANCHOR_TOLERANCE = 15.0
+# Reviewer gate (D13-B): a blind reviewer lists checkable claims from the
+# written deliverables, harness code verifies each quote against the
+# documents, and the worker answers COVERED/FIXED/REJECTED per item.
+# Skipped when /tmp/ple/space.json exists (a searched design space has its
+# own gates). REVIEW=0 restores the pre-D13-B behavior.
+REVIEW = os.environ.get("REVIEW", "1") == "1"
 # Harness-run design-space search (D10-A): the worker states the design
 # space and the evaluator; harness code runs search_runner.py over them, so
 # the objective is optimized by search, not by hand-picked values. The
@@ -386,6 +393,29 @@ ANCHOR_BLIND = """You cross-check an engineer's model by re-deriving analysis qu
 
 ANCHOR_ARBITER = """You arbitrate a disagreement about analysis quantities. You get the engineer's values with their basis, and an independent re-derivation of the same quantities. For each conflicting id, decide which side used a wrong assumption, load case, factor or unit, and name it with its document and clause; if you cannot decide, reply UNRESOLVED for that id. Compute with code where needed. Never read /tmp/ple or any output folder. Do not create or change any file. Reply with a numbered list, one line per conflicting id: either "the wrong assumption is ..., per <document and clause>" or "UNRESOLVED"."""
 
+# Reviewer gate (D13-B): a blind reviewer lists checkable claims from the
+# written deliverables, with exact quotes; harness code verifies each quote
+# against the documents before the worker is asked to confirm the claims.
+REVIEWER = """You prepare the marking sheet an expert reviewer would use for this task. You see the task and its
+source files, never the engineer's work. With your tools (bash starts in {workdir}) read the source
+files; never read /tmp/ple or any output folder. List at most 25 items, the most decisive first:
+everything the task explicitly asks for; every contradiction, outdated value, missing input or
+unsupported claim in the sources that a careful engineer must notice; every number a correct answer
+must state, computed by you with code; every decision or recommendation it must take. Reply with
+ONLY a JSON list, one object per item: {"n": <integer>, "item": "<what a correct answer states>",
+"doc": "<path of the source document, or TASK>", "quote": "<verbatim text from that document, at
+most 200 characters>", "numbers": [<values a correct answer states>]}. Do not invent evidence. Do
+not create or change any file."""
+
+REVIEW_ASK = """An independent reviewer who has not seen your work expects the points below. The reviewer can be
+wrong: check each one against its source before you act. Correct or complete the deliverables where
+a point is right and missing; do not pad, and keep the format the task asks for. For each n reply
+with one line: "<n>: COVERED <file and location>", "<n>: FIXED <file and location>" or
+"<n>: REJECTED <reason with its source>". After these lines, reply with the complete updated summary
+of all deliverables, in the same format as your previous summary."""
+
+REVIEW_REASK = """The reviewer gate is missing answers. Every numbered item below still needs a line "<n>: COVERED", "<n>: FIXED" or "<n>: REJECTED" with the reason; a COVERED or FIXED item whose numbers appear nowhere in the deliverables or the summary counts as unanswered too. Reply with the per-item lines and the complete updated summary of all deliverables, in the same format as your previous summary."""
+
 # Document sweep (D8), lead-tested: extracts limit-language lines from every
 # readable task document (text, PDF via pdftotext, docx, xlsx, dxf), ranks
 # documents by hit count, and classifies superseded/cancelled/void/obsolete/
@@ -432,8 +462,18 @@ def text(p):
   if low.endswith((".md", ".txt", ".yaml", ".yml", ".json")):
     return open(p, encoding="utf-8", errors="replace").read(400000)
   if low.endswith(".pdf"):
-    r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=90)
-    return r.stdout.decode("utf-8", "replace")
+    try:
+      r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=90)
+      if r.returncode == 0:
+        return r.stdout.decode("utf-8", "replace")
+    except OSError:
+      pass
+    try:
+      import pypdfium2
+      doc = pypdfium2.PdfDocument(open(p, "rb").read())
+      return "\n".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    except ImportError:
+      return ""
   if low.endswith(".docx"):
     x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "replace")
     x = re.sub(r"</w:tc>", " | ", x)
@@ -671,6 +711,259 @@ dead_rows = [r[:160] for r in rows if any(bad(p, r) for p in dead)]
 print("REGISTER_ROWS=%d" % len(rows))
 print("REGISTER_RESULT=" + json.dumps({"file": label, "rows": len(rows), "uncited": uncited, "dead_cited": len(dead_rows), "dead_rows": dead_rows[:10]}))
 """
+
+# Reviewer gate (D13-B): verifies the blind reviewer's quotes against the
+# documents. The harness substitutes the item list and the task text.
+# A quote found in the document's extracted text or the task text is
+# verified; an image or a scanned PDF (too little extractable text) keeps
+# its item marked unverified; anything else is dropped as unverifiable.
+REVIEW_SCAN = r"""
+import html, json, os, re, subprocess, sys, zipfile
+
+items = __ITEMS__
+task = __TASK__
+
+
+def strip(x):
+  return html.unescape(re.sub(r"<[^>]+>", " ", x))
+
+
+def sheet_rows(z):
+  shared = []
+  if "xl/sharedStrings.xml" in z.namelist():
+    raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
+  out = []
+  for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    raw = z.read(name).decode("utf-8", "replace")
+    for row in re.findall(r"<row\b.*?</row>", raw, re.S):
+      cells = []
+      for attrs, body in re.findall(r"<c\b([^>]*[^/>])?>(.*?)</c>", row, re.S):
+        v = " ".join(strip(body).split())
+        if 't="s"' in attrs and v.isdigit() and int(v) < len(shared):
+          v = " ".join(shared[int(v)].split())
+        if v:
+          cells.append(v)
+      if cells:
+        out.append(" | ".join(cells))
+  return out
+
+
+def text(p):
+  low = p.lower()
+  if low.endswith((".md", ".txt", ".yaml", ".yml", ".json", ".csv")):
+    return open(p, encoding="utf-8", errors="replace").read(400000)
+  if low.endswith(".pdf"):
+    try:
+      r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=90)
+      if r.returncode == 0:
+        return r.stdout.decode("utf-8", "replace")
+    except OSError:
+      pass
+    try:
+      import pypdfium2
+      doc = pypdfium2.PdfDocument(open(p, "rb").read())
+      return "\n".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    except ImportError:
+      return ""
+  if low.endswith(".docx"):
+    x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "replace")
+    return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
+  if low.endswith(".xlsx"):
+    return "\n".join(sheet_rows(zipfile.ZipFile(p)))
+  if low.endswith((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".webp")):
+    return ""
+  return None
+
+
+def norm(s):
+  return re.sub(r"\s+", " ", s).strip().lower()
+
+
+SCANNED_CHARS = 200
+out = []
+for item in items:
+  doc, quote = item.get("doc") or "", item.get("quote") or ""
+  state, why = "dropped", ""
+  body = None
+  try:
+    body = text(doc)
+  except Exception as exc:
+    body, why = None, type(exc).__name__
+  if norm(quote) and norm(quote) in norm(task):
+    state = "verified"
+  elif body is None:
+    state, why = "dropped", why or "unreadable or missing"
+  elif not norm(body) and doc.lower().endswith((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".webp")):
+    state, why = "unverified", "image"
+  elif len(norm(body)) < SCANNED_CHARS and doc.lower().endswith(".pdf"):
+    state, why = "unverified", "scanned pdf"
+  elif norm(quote) in norm(body):
+    state = "verified"
+  else:
+    state, why = "dropped", "quote not found"
+  out.append({"n": item.get("n"), "state": state, "why": why})
+print("REVIEW_VERIFY=" + json.dumps({"items": out}))
+"""
+
+# Reviewer gate (D13-B): checks that the numbers behind COVERED/FIXED items
+# occur in the deliverable files or the summary. Numbers compare within
+# 0.5% after thousands separators are stripped.
+REVIEW_NUMSCAN = r"""
+import html, io, json, os, re, subprocess, sys, zipfile
+
+required = __NUMBERS__
+texts = [__TEXT__]
+marker = __MARKER__
+try:
+  mark_time = os.path.getmtime(marker) if marker else None
+except OSError:
+  mark_time = None
+
+SKIP_DIRS = ("templates",)
+CAP_FILES, CAP_BYTES, CAP_TEXT = 300, 2000000, 200000
+
+
+def strip(x):
+  return html.unescape(re.sub(r"<[^>]+>", " ", x))
+
+
+def sheet_rows(z):
+  shared = []
+  if "xl/sharedStrings.xml" in z.namelist():
+    raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
+  out = []
+  for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    raw = z.read(name).decode("utf-8", "replace")
+    for row in re.findall(r"<row\b.*?</row>", raw, re.S):
+      cells = []
+      for attrs, body in re.findall(r"<c\b([^>]*[^/>])?>(.*?)</c>", row, re.S):
+        v = " ".join(strip(body).split())
+        if 't="s"' in attrs and v.isdigit() and int(v) < len(shared):
+          v = " ".join(shared[int(v)].split())
+        if v:
+          cells.append(v)
+      if cells:
+        out.append(" | ".join(cells))
+  return out
+
+
+def member_text(z, name):
+  low = name.lower()
+  if low.endswith((".md", ".txt", ".yaml", ".yml", ".json", ".csv")):
+    return z.read(name).decode("utf-8", "replace")
+  if low.endswith(".pdf"):
+    try:
+      import pypdfium2
+      doc = pypdfium2.PdfDocument(z.read(name))
+      return "\n".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    except Exception:
+      return None
+  if low.endswith(".docx"):
+    x = z.read(name).decode("utf-8", "replace")
+    return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
+  if low.endswith(".xlsx"):
+    try:
+      return "\n".join(sheet_rows(zipfile.ZipFile(io.BytesIO(z.read(name)))))
+    except Exception:
+      return None
+  return None
+
+
+def text(p):
+  low = p.lower()
+  if low.endswith((".md", ".txt", ".yaml", ".yml", ".json", ".csv")):
+    return open(p, encoding="utf-8", errors="replace").read(400000)
+  if low.endswith(".pdf"):
+    try:
+      r = subprocess.run(["pdftotext", "-layout", p, "-"], capture_output=True, timeout=90)
+      if r.returncode == 0:
+        return r.stdout.decode("utf-8", "replace")
+    except OSError:
+      pass
+    try:
+      import pypdfium2
+      doc = pypdfium2.PdfDocument(open(p, "rb").read())
+      return "\n".join(doc[i].get_textpage().get_text_range() for i in range(len(doc)))
+    except ImportError:
+      return ""
+  if low.endswith(".docx"):
+    x = zipfile.ZipFile(p).read("word/document.xml").decode("utf-8", "replace")
+    return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
+  if low.endswith(".xlsx"):
+    return "\n".join(sheet_rows(zipfile.ZipFile(p)))
+  return None
+
+
+seen = 0
+for root, dirs, files in os.walk("."):
+  dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_DIRS)
+  for n in sorted(files):
+    if seen >= CAP_FILES:
+      break
+    p = os.path.join(root, n)
+    try:
+      if os.path.getsize(p) > CAP_BYTES:
+        continue
+      if mark_time is not None and os.path.getmtime(p) <= mark_time:
+        continue
+      if p.lower().endswith(".zip"):
+        with zipfile.ZipFile(p) as z:
+          for name in z.namelist():
+            if seen >= CAP_FILES:
+              break
+            body = member_text(z, name)
+            if body:
+              seen += 1
+              texts.append(body[:CAP_TEXT])
+        continue
+      body = text(p)
+    except Exception:
+      continue
+    if body:
+      seen += 1
+      texts.append(body[:CAP_TEXT])
+
+tokens = set()
+for body in texts:
+  for m in re.finditer(r"-?\d[\d,]*(?:\.\d+)?", body):
+    try:
+      tokens.add(float(m.group(0).replace(",", "")))
+    except ValueError:
+      pass
+found = []
+for n in required:
+  if n == 0:
+    if 0.0 in tokens:
+      found.append(n)
+  elif any(abs(t - n) <= 0.005 * abs(n) for t in tokens):
+    found.append(n)
+print("REVIEW_NUMBERS=" + json.dumps(
+    {"found": found, "missing": [n for n in required if n not in found]}))
+"""
+
+REVIEW_VERDICT_LINE = re.compile(
+    r"\s*\d+\s*[:.\-]\s*(COVERED|FIXED|REJECTED)\b", re.I)
+
+
+def strip_review_verdicts(text):
+  """Removes the per-item verdict lines from a reviewer-gate reply.
+
+  The verdict lines are parsed separately; the remaining text is the
+  worker's updated summary, or noise when nothing is left.
+
+  Args:
+    text: The raw reply carrying verdict lines and possibly a summary.
+
+  Returns:
+    The reply without verdict lines, stripped.
+  """
+  kept = [
+      line for line in str(text or "").splitlines()
+      if not REVIEW_VERDICT_LINE.match(line)
+  ]
+  return "\n".join(kept).strip()
 
 # Package check (D8): log-only. Lists the workdir tree plus every zip's
 # contents and reports which expected deliverable filenames are absent. The
@@ -1618,6 +1911,15 @@ async def _solve(session):
     The final summary message from the worker.
   """
   total = session.time_left()
+
+  # Reviewer number-scan marker: only deliverables written after this point
+  # count as delivered
+  marker_path = None
+  try:
+    await session.write_file("/tmp/ple/started", "")
+    marker_path = "/tmp/ple/started"
+  except Exception:  # pylint: disable=broad-except
+    marker_path = None
 
   def until(share):
     """Computes the remaining seconds when `share` of total task time is left.
@@ -3178,11 +3480,209 @@ async def _solve(session):
       await session.log(f"anchors: failed: {type(exc).__name__}")
       return False
 
+  review_done = False
+
+  async def run_reviewer() -> None:
+    """Runs the blind reviewer gate over the written deliverables (D13-B).
+
+    Skipped when REVIEW is off, when it already ran, when
+    /tmp/ple/space.json exists (a searched design space has its own
+    gates), or when time or budget run short. A blind READ_ONLY
+    conversation through a `BlindSession` lists up to 25 checkable claims
+    with exact quotes; harness code verifies each quote against the
+    documents (image files and scanned PDFs keep their item marked
+    unverified, everything unverifiable is dropped), the worker answers
+    COVERED/FIXED/REJECTED per kept item, and COVERED/FIXED numbers must
+    occur in the deliverables or the summary; failing items are re-asked
+    once. The verdict list never becomes the final message, and a failure
+    at any step never blocks delivery.
+
+    Args:
+      None. Mutates `summary`, `review_done` (nonlocal).
+    """
+    nonlocal summary, review_done
+    if not REVIEW or review_done:
+      return
+    try:
+      await session.read_file(f"{LEDGER_DIR}/space.json")
+      return
+    except Exception:
+      pass
+    if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
+      return
+    review_done = True
+    try:
+      reply = await agent(
+          session,
+          conversation(REVIEWER, BlindSession(session), task),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+      )
+      start, end = (reply or "").find("["), (reply or "").rfind("]")
+      parsed = []
+      if start != -1 and end > start:
+        try:
+          parsed = json.loads(reply[start : end + 1])
+        except ValueError:
+          parsed = []
+      items = []
+      for entry in parsed if isinstance(parsed, list) else []:
+        if not isinstance(entry, dict):
+          continue
+        try:
+          n = int(entry.get("n"))
+        except (TypeError, ValueError):
+          continue
+        item, doc = str(entry.get("item") or ""), str(entry.get("doc") or "")
+        quote = str(entry.get("quote") or "")
+        raw = entry.get("numbers")
+        numbers = []
+        if isinstance(raw, list):
+          for v in raw:
+            if isinstance(v, bool):
+              continue
+            if isinstance(v, (int, float)):
+              f = float(v)
+              if math.isfinite(f):
+                numbers.append(v if isinstance(v, int) else f)
+            elif isinstance(v, str):
+              m = re.search(r"-?\d[\d,]*(?:\.\d+)?", v)
+              if not m:
+                continue
+              body = m.group(0).replace(",", "")
+              try:
+                numbers.append(
+                    int(body) if re.fullmatch(r"-?\d+", body) else float(body))
+              except ValueError:
+                continue
+        if item and doc and quote:
+          items.append({
+              "n": n, "item": item, "doc": doc, "quote": quote,
+              "numbers": numbers,
+          })
+      items = items[:25]
+      if not items:
+        await session.log("review: no items")
+        return
+      check = await session.exec(
+          "timeout 300 python3 - <<'PLEREVQ'\n"
+          + REVIEW_SCAN.replace("__ITEMS__", json.dumps(items)).replace(
+              "__TASK__", json.dumps(task))
+          + "\nPLEREVQ",
+          timeout_sec=300,
+      )
+      out = str(check.get("output", ""))
+      mark = out.rfind("REVIEW_VERIFY=")
+      if mark == -1:
+        await session.log("review: verify failed")
+        return
+      states = {
+          entry["n"]: entry
+          for entry in json.loads(
+              out[mark + len("REVIEW_VERIFY="):].strip()
+          ).get("items", [])
+          if isinstance(entry, dict) and "n" in entry
+      }
+      kept = [
+          item for item in items
+          if states.get(item["n"], {}).get("state")
+          in ("verified", "unverified")
+      ]
+      dropped = len(items) - len(kept)
+      unverified = sum(
+          1 for item in kept
+          if states[item["n"]]["state"] == "unverified"
+      )
+      await session.log(
+          f"review: items={len(items)} kept={len(kept)}"
+          f" dropped={dropped} unverified={unverified}"
+      )
+      if not kept:
+        return
+      listing = []
+      for item in kept:
+        scanned = states[item["n"]]["state"] == "unverified"
+        listing.append(
+            f'{item["n"]}. {item["item"]} (quote from {item["doc"]}:'
+            f' "{item["quote"][:160]}"; numbers:'
+            f' {json.dumps(item["numbers"])})'
+            + (" [unverified quote: the document is a scan or image]"
+               if scanned else "")
+        )
+      to_work(f"{REVIEW_ASK}\n\n" + "\n".join(listing))
+      verdict = await agent(
+          session, work, TOOLS, until(CHECK_SHARE / 2)
+      )
+      verdicts = {}
+      for line in str(verdict or "").splitlines():
+        m = re.match(
+            r"\s*(\d+)\s*[:.\-]\s*(COVERED|FIXED|REJECTED)\b", line, re.I
+        )
+        if m:
+          verdicts[int(m.group(1))] = m.group(2).upper()
+      residue = strip_review_verdicts(verdict)
+      if len(residue) > 200:
+        summary = residue
+      required = []
+      for item in kept:
+        if (
+            verdicts.get(item["n"]) in ("COVERED", "FIXED")
+            and item["numbers"]
+        ):
+          required.extend(item["numbers"])
+      found = set()
+      if required:
+        check2 = await session.exec(
+            "timeout 300 python3 - <<'PLEREVN'\n"
+            + REVIEW_NUMSCAN.replace(
+                "__NUMBERS__", json.dumps(required)
+            ).replace("__TEXT__", json.dumps((summary or "")[-20000:]))
+            .replace("__MARKER__", json.dumps(marker_path))
+            + "\nPLEREVN",
+            timeout_sec=300,
+        )
+        out2 = str(check2.get("output", ""))
+        mark2 = out2.rfind("REVIEW_NUMBERS=")
+        if mark2 != -1:
+          found = set(
+              json.loads(
+                  out2[mark2 + len("REVIEW_NUMBERS="):].strip()
+              ).get("found", [])
+          )
+      failing = []
+      for item in kept:
+        state = verdicts.get(item["n"])
+        if state is None:
+          failing.append(item)
+        elif state in ("COVERED", "FIXED") and item["numbers"]:
+          if not all(num in found for num in item["numbers"]):
+            failing.append(item)
+      await session.log(
+          f"review: verdicts={len(verdicts)} failing={len(failing)}"
+      )
+      if not failing:
+        return
+      detail = "\n".join(f'{item["n"]}. {item["item"]}' for item in failing)
+      to_work(f"{REVIEW_REASK}\n\n{detail}")
+      fix_reply = await agent(
+          session, work, TOOLS, until(CHECK_SHARE / 2), final=True
+      )
+      # Final-message protection: the verdict list and a short re-ask reply
+      # must never overwrite a real summary
+      residue = strip_review_verdicts(fix_reply)
+      if residue != str(fix_reply or ""):
+        session.final_message = residue
+      if residue and len(residue) > 200:
+        summary = residue
+    except Exception as exc:  # pylint: disable=broad-except
+      await session.log(f"review: failed: {type(exc).__name__}")
+
   await run_gate()
   if await run_anchors():
     if objective_conflict:
       await extra_sweep()
     await run_gate()
+  await run_reviewer()
   await run_clause_gate()
   await run_register_gate()
   for _ in range(MAX_FIX_ROUNDS):
