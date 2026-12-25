@@ -40,24 +40,29 @@ CAP, TEXT, FULL = 150, 170, 900
 
 NUM = re.compile(
     r"^(?:(section|sec\.?|clause|paragraph|para\.?|note|item|§)\s*)?"
-    r"((?:[A-Z]\.)?\d{1,2}(?:\.\d{1,2}){0,3})\s*[.):]?\s+"
+    r"((?:[A-Z]\.)?(?:\d{1,2}-)?\d{1,2}(?:\.\d{1,2}){0,3})\s*[.):]?\s+"
     r"(?:[-\u2013\u2014]\s*)?(\S.*)$", re.I)
 NAMED = re.compile(
     r"^(table|figure|appendix|response|requirement)\s+"
     r"([A-Z]?-?\d{1,2}(?:[-.]\d{1,2})?|[A-Z])(?![A-Za-z0-9])[ .:\-\u2013\u2014]*(.*)$", re.I)
+# a dash-form number followed by a unit ("1-1.5 m") is a measurement, not
+# a clause; longer units first so "mm" is not read as "m"
+UNIT = re.compile(r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa|gpm|gal|hp|kW|MW|kV|sec|min|hr|ton|m)\b", re.I)
 
 
 def strip(x):
   return html.unescape(re.sub(r"<[^>]+>", " ", x))
 
 
-def sheet_rows(z):
+def sheet_rows(z, only=None):
   shared = []
   if "xl/sharedStrings.xml" in z.namelist():
     raw = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
     shared = [strip(a) for a in re.findall(r"<si\b.*?</si>|<si/>", raw, re.S)]
   out = []
   for name in sorted(n for n in z.namelist() if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
+    if only and name != only:
+      continue
     raw = z.read(name).decode("utf-8", "replace")
     for row in re.findall(r"<row\b.*?</row>", raw, re.S):
       cells = []
@@ -93,7 +98,17 @@ def text(p):
 
 
 def key(num):
-  return [int(x) if x.isdigit() else ord(x[0]) + 100 for x in num.split(".")]
+  out = []
+  for x in num.split("."):
+    if x.isdigit():
+      out.append(int(x))
+    elif re.match(r"^\d{1,2}-\d{1,3}$", x):
+      # a chapter-prefixed clause number, e.g. UFC's 3-11.2.1
+      a, b = x.split("-")
+      out += [int(a), int(b)]
+    else:
+      out.append(ord(x[0]) + 100)
+  return out
 
 
 def follows(prev, cur):
@@ -117,11 +132,14 @@ def clauses(body):
       label = n.group(1).title() + " " + n.group(2)
     elif m and re.search(r"[A-Za-z]{2,}", m.group(3)) and re.match(r"[A-Za-z(\"'\u201c]", m.group(3)):
       word, num, title = m.groups()
+      # a chapter-prefixed number is a clause unless a unit follows
+      # ("1-1.5 m of clear width" is a measurement, not a clause)
+      chapter = "-" not in num or not UNIT.match(title)
       k = key(num)
       if (word or "").lower() in ("note", "item"):
-        if follows(notes, k):
+        if chapter and follows(notes, k):
           notes, label = k, "Note " + num
-      elif follows(prev, k):
+      elif chapter and follows(prev, k):
         prev, label = k, num
     if label and label not in seen:
       seen.add(label)
@@ -163,6 +181,31 @@ def named(label, where):
   return bool(re.search(label[:3] + r"[a-z]*\.?\s*" + re.escape(num) + r"(?![0-9A-Za-z])", where, re.I))
 
 
+def register_sheet(z):
+  # worksheet path of the sheet whose tab carries the register
+  try:
+    wb = z.read("xl/workbook.xml").decode("utf-8", "replace")
+    rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+  except (KeyError, zipfile.BadZipFile):
+    return None
+  rel = {}
+  for tag in re.findall(r"<Relationship\b[^>]*/?>", rels):
+    rid = re.search(r'Id="([^"]*)"', tag)
+    target = re.search(r'Target="([^"]*)"', tag)
+    if rid and target:
+      rel[rid.group(1)] = target.group(1)
+  for tag in re.findall(r"<sheet\b[^>]*/?>", wb):
+    name = re.search(r'name="([^"]*)"', tag)
+    rid = re.search(r'r:id="([^"]*)"', tag)
+    if not name or not rid or not re.search(r"register|compliance matrix", name.group(1), re.I):
+      continue
+    target = rel.get(rid.group(1), "").lstrip("/")
+    if not target.startswith("xl/"):
+      target = "xl/" + target
+    return target
+  return None
+
+
 def register():
   """(label, rows): each row is (whole row, its clause cells or whole row)."""
   found = []
@@ -173,18 +216,32 @@ def register():
       ok = lambda x: "register" in os.path.basename(x).lower() and x.lower().endswith((".csv", ".xlsx"))
       try:
         if ok(n):
-          found.append((0, os.path.getmtime(p), p, open(p, "rb").read()))
+          found.append((0, os.path.getmtime(p), p, open(p, "rb").read(), None))
         elif n.lower().endswith(".zip"):
           with zipfile.ZipFile(p) as z:
-            found += [(1, os.path.getmtime(p), p + "!" + m, z.read(m)) for m in z.namelist() if ok(m)]
+            found += [(1, os.path.getmtime(p), p + "!" + m, z.read(m), None) for m in z.namelist() if ok(m)]
+            for m in z.namelist():
+              if ok(m) or not m.lower().endswith(".xlsx"):
+                continue
+              try:
+                sheet = register_sheet(zipfile.ZipFile(io.BytesIO(z.read(m))))
+              except Exception:
+                continue
+              if sheet:
+                found.append((-1, os.path.getmtime(p), p + "!" + m, z.read(m), sheet))
+        elif n.lower().endswith(".xlsx"):
+          with zipfile.ZipFile(p) as z:
+            sheet = register_sheet(z)
+          if sheet:
+            found.append((-2, os.path.getmtime(p), p, open(p, "rb").read(), sheet))
       except Exception:
         continue
-  for _, _, label, data in sorted(found, key=lambda f: f[:3], reverse=True):
+  for _, _, label, data, sheet in sorted(found, key=lambda f: f[:3], reverse=True):
     try:
       if label.lower().endswith(".csv"):
         table = [[(str(i), v) for i, v in enumerate(r) if v] for r in csv.reader(io.StringIO(data.decode("utf-8-sig", "replace")))]
       else:
-        table = sheet_rows(zipfile.ZipFile(io.BytesIO(data)))
+        table = sheet_rows(zipfile.ZipFile(io.BytesIO(data)), only=sheet)
     except Exception:
       continue
     cols, rows = set(), []
@@ -218,8 +275,9 @@ def main():
       if body is None:
         continue
       status += [(p, " ".join(l.split())[:TEXT]) for l in body.splitlines() if STATUS.search(l)] if len(body) <= LONG_DOC_CHARS else []
-      if len(body) <= LONG_DOC_CHARS:
-        live[p] = clauses(body)
+      # a long published standard keeps no clause list, but stays live so it
+      # can be reported as uncited when no register row cites it
+      live[p] = clauses(body) if len(body) <= LONG_DOC_CHARS else []
   label, rows = register()
   try:
     excused = json.load(open("/tmp/ple/no_requirements.json", encoding="utf-8"))
