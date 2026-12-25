@@ -769,7 +769,7 @@ def case_register_xlsx():
     cwd = os.getcwd()
     os.chdir(tmp)
     try:
-      label, rows = cg.register()
+      label, rows, _ = cg.register()
     finally:
       os.chdir(cwd)
     check("8: the artifact register is found through the sheet name",
@@ -777,7 +777,7 @@ def case_register_xlsx():
     check("8: the artifact register sheet yields its 5 rows",
           len(rows) == 5)
     check("8: the register sheet rows carry clause cells", all(
-          "UFC" in whole or "PCSFA" in whole for whole, _ in rows))
+          "UFC" in whole or "PCSFA" in whole for whole, *_ in rows))
 
     plain = tmp / "plain"
     plain.mkdir()
@@ -787,14 +787,14 @@ def case_register_xlsx():
     cwd = os.getcwd()
     os.chdir(plain)
     try:
-      label, rows = cg.register()
+      label, rows, _ = cg.register()
     finally:
       os.chdir(cwd)
     check("8: a sheet-named register is found in a plain xlsx",
           label == str(plain / "design.xlsx") or label.endswith("design.xlsx"))
     check("8: only the register sheet is read",
-          len(rows) == 3 and any("SDC-02" in whole for whole, _ in rows)
-          and not any("conduit" in whole for whole, _ in rows))
+          len(rows) == 3 and any("SDC-02" in whole for whole, *_ in rows)
+          and not any("conduit" in whole for whole, *_ in rows))
 
     zipped = tmp / "zipped"
     zipped.mkdir()
@@ -806,7 +806,7 @@ def case_register_xlsx():
     cwd = os.getcwd()
     os.chdir(zipped)
     try:
-      label, rows = cg.register()
+      label, rows, _ = cg.register()
     finally:
       os.chdir(cwd)
     check("8: a sheet-named register is found inside a zip",
@@ -823,7 +823,7 @@ def case_register_xlsx():
     cwd = os.getcwd()
     os.chdir(winner)
     try:
-      label, rows = cg.register()
+      label, rows, _ = cg.register()
     finally:
       os.chdir(cwd)
     check("8: a file named register still wins", label.endswith(

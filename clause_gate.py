@@ -16,7 +16,8 @@
 
 Runs inside the task container, standard library only. Lists the numbered
 clauses, notes and tables of every live task document, finds the newest
-register deliverable, and prints the clauses no register row names. Generic:
+register deliverable, and prints the clauses no register row names, plus
+suspect register rows a grader would count as wrong (D13-A7). Generic:
 no task ids, no grader access; it sees only what the agent sees.
 """
 
@@ -32,7 +33,9 @@ import zipfile
 
 SKIP_DIRS = ("output", "templates")
 DEAD = re.compile(r"supersed|cancel|void|obsolete|archive", re.I)
-STATUS = re.compile(r"supersed|cancelled|obsolete|not adopted|for reference only|do not cite", re.I)
+STATUS = re.compile(
+    r"supersed|cancelled|obsolete|not adopted|for reference only"
+    r"|do[ _-]not[ _-]cite", re.I)
 # more clauses than this is a published standard: consulted, not enumerated
 LONG_DOC_CHARS = 60000
 BINARY = (".ifc", ".rvt", ".ply", ".las", ".laz", ".e57", ".step", ".stp")
@@ -48,6 +51,33 @@ NAMED = re.compile(
 # a dash-form number followed by a unit ("1-1.5 m") is a measurement, not
 # a clause; longer units first so "mm" is not read as "m"
 UNIT = re.compile(r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa|gpm|gal|hp|kW|MW|kV|sec|min|hr|ton|m)\b", re.I)
+
+# --- register hygiene (D13-A7): suspect rows, deterministic, no model call
+WORD_NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+            "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+# a document-code-like token: "ASCE 7-22", "UFC 3-301-01", "SDC-02", "P-2192"
+DOCREF = re.compile(
+    r"(?<![\w.])(?:[A-Z]{2,}[-\s][\w.\-]*\d[\w.\-]*|[A-Z]-\d[\w.\-]*)")
+CLAUSETOK = re.compile(
+    r"(?<![\w.])((?:table|figure|appendix|sheet|section|sec\.?|clause|note"
+    r"|part|chapter)\s*)?(\d{1,2}(?:\.\d{1,2}){0,3}-\d{1,3}(?:\.\d{1,2}){0,2}"
+    r"|\d{1,2}-\d{1,3}(?:\.\d{1,2}){0,2}"
+    r"|\d{1,2}(?:\.\d{1,2}){1,3}|\d{1,2})(?![\w.])", re.I)
+NUMTOK = re.compile(
+    r"(?<![\w.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![\w])")
+UNIT_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(degC|degF|m2|m3|mm|cm|km|ft|in|kg|lb|kip|psi|psf|ksf|kN|kPa|MPa|GPa"
+    r"|gpm|gal|hp|kW|MW|kV|ton|m)\b", re.I)
+UNIT_DIM = {"mm": "L", "cm": "L", "m": "L", "km": "L", "ft": "L", "in": "L",
+            "kg": "M", "lb": "M", "psi": "P", "psf": "P", "ksf": "P",
+            "kPa": "P", "MPa": "P", "GPa": "P", "kW": "W", "MW": "W",
+            "hp": "W", "kip": "F"}
+UNIT_VAL = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "ft": 0.3048,
+            "in": 0.0254, "kg": 1.0, "lb": 0.45359237, "kip": 453.59237,
+            "psi": 6894.757, "psf": 47.88026, "ksf": 47880.26,
+            "kPa": 1000.0, "MPa": 1e6, "GPa": 1e9, "kW": 1000.0,
+            "MW": 1e6, "hp": 745.6999}
 
 
 def strip(x):
@@ -181,6 +211,180 @@ def named(label, where):
   return bool(re.search(label[:3] + r"[a-z]*\.?\s*" + re.escape(num) + r"(?![0-9A-Za-z])", where, re.I))
 
 
+def word_num(word):
+  n = WORD_NUM.get(word.lower())
+  if n is not None:
+    return n
+  try:
+    return int(word)
+  except ValueError:
+    return None
+
+
+def parse_limits(task_text):
+  """Register limits: defaults, each replaced by what the task text states.
+
+  Args:
+    task_text: The task brief text, or "" when unavailable.
+
+  Returns:
+    A dict with keys "doc" (documents per row), "clause" (clauses per row),
+    "number" (numbers per row), "row" (rows judged) and "value" (whether
+    the value column is scored, so a contradiction is suspect).
+  """
+  limits = {"doc": 1, "clause": 3, "number": 8, "row": 150, "value": True}
+  t = " ".join((task_text or "").split())
+  words = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+  m = re.search(words + r"\s+clauses?", t, re.I)
+  if m and word_num(m.group(1)):
+    limits["clause"] = word_num(m.group(1))
+  m = re.search(words + r"\s+numbers?", t, re.I)
+  if m and word_num(m.group(1)):
+    limits["number"] = word_num(m.group(1))
+  m = re.search(r"(?:at most|first|only the first)\s*(\d+)\s+rows", t, re.I)
+  if m:
+    limits["row"] = int(m.group(1))
+  if re.search(r"value[^.\n]{0,80}not[^.\n]{0,30}scored", t, re.I):
+    limits["value"] = False
+  return limits
+
+
+def number(value):
+  try:
+    return float(str(value).replace(",", ""))
+  except ValueError:
+    return None
+
+
+def numbers_in(text):
+  out = []
+  for m in NUMTOK.finditer(text or ""):
+    v = number(m.group(1))
+    if v is not None:
+      out.append(v)
+  return out
+
+
+def unit_pairs(text):
+  out = []
+  for m in UNIT_RE.finditer(text or ""):
+    v = number(m.group(1))
+    if v is not None:
+      out.append((v, m.group(2).lower()))
+  return out
+
+
+def converts(value, unit, pairs):
+  """Whether value in unit matches a clause number in a convertible unit."""
+  u = (unit or "").lower()
+  dim = UNIT_DIM.get(u)
+  if dim is None or value is None:
+    return False
+  base = value * UNIT_VAL.get(u, 1.0)
+  for n, u2 in pairs:
+    if UNIT_DIM.get(u2) == dim and u2 in UNIT_VAL:
+      other = n * UNIT_VAL[u2]
+      if abs(base - other) <= 0.005 * max(abs(base), abs(other)):
+        return True
+  return False
+
+
+def clause_occurs(num, name, body):
+  if name and re.search(
+      re.escape(name.strip()) + r"\s*" + re.escape(num), body, re.I
+  ):
+    return True
+  return bool(re.search(r"(?<![0-9.])" + re.escape(num) + r"(?![0-9])", body))
+
+
+def clause_text_of(clauses_list, toks, body):
+  """The cited clause's text, or a window around the number in the body."""
+  for _, num in toks:
+    for label, text in clauses_list or []:
+      if label.split()[-1] == num:
+        return text
+  for _, num in toks:
+    m = re.search(r"(?<![0-9.])" + re.escape(num) + r"(?![0-9])", body or "")
+    if m:
+      return (body or "")[m.start():m.start() + 900]
+  return ""
+
+
+def hygiene(live, bodies, banned, rows, limits):
+  """Suspect register rows with reasons (D13-A7).
+
+  Args:
+    live: doc path -> clause list (empty for long or binary documents).
+    bodies: doc path -> extracted text, or None for binaries.
+    banned: doc paths the status statements mark do-not-cite.
+    rows: register rows as (whole, clause cells, doc, value, units) strings.
+    limits: task-stated limits from `parse_limits`.
+
+  Returns:
+    A list of "reason | row excerpt" strings, counted in full and printed
+    capped. Documents are counted against the live workspace corpus, so a
+    citation that matches no workspace document falls to the not-in-workspace
+    check instead of the multi-document one.
+  """
+  out = []
+  for whole, cl, doc, value, units in rows:
+    reasons = []
+    cited = sorted(p for p in live if cites(p, whole))
+    refs = (doc + " | " + cl) if doc else cl
+    docrefs = []
+    for m in DOCREF.finditer(refs):
+      if m.group(0) not in docrefs:
+        docrefs.append(m.group(0))
+    toks = [(m.group(1), m.group(2)) for m in CLAUSETOK.finditer(cl)]
+    if len(cited) > limits["doc"]:
+      reasons.append(
+          f"cites {len(cited)} documents (limit {limits['doc']})")
+    if len(toks) > limits["clause"]:
+      reasons.append(
+          f"cites {len(toks)} clauses (limit {limits['clause']})")
+    rest = DOCREF.sub(" ", whole)
+    for _, num in toks:
+      rest = re.sub(
+          r"(?<![\w.])" + re.escape(num) + r"(?![\w.])", " ", rest)
+    nums = numbers_in(rest)
+    if len(nums) > limits["number"]:
+      reasons.append(
+          f"carries {len(nums)} numbers (limit {limits['number']})")
+    for p in cited:
+      if p in banned:
+        reasons.append(f"cites {p} which is marked do-not-cite")
+    if live:
+      for tok in docrefs:
+        if not any(cites(p, tok) for p in live):
+          reasons.append(f"cites {tok} which is not in the workspace")
+    primary = cited[0] if cited else None
+    body = bodies.get(primary) if primary else None
+    if primary and body and toks and not any(
+        clause_occurs(num, name, body) for name, num in toks
+    ):
+      reasons.append(
+          "cited clause " + ", ".join(num for _, num in toks)
+          + f" does not occur in {primary}")
+    if primary and limits["value"] and body:
+      values = numbers_in(re.sub(r"\([^)]*\)", " ", value))
+      text = clause_text_of(live.get(primary), toks, body)
+      cnums = numbers_in(text)
+      cpairs = unit_pairs(text)
+      if values and cnums:
+        covered = any(
+            abs(v - n) <= 0.005 * max(abs(v), abs(n))
+            for v in values for n in cnums
+        ) or any(converts(v, u, cpairs) for v, u in unit_pairs(
+            value + " " + units))
+        if not covered:
+          reasons.append(
+              "value " + " ".join(value.split())[:40]
+              + " is not stated by the cited clause")
+    for reason in reasons:
+      out.append(reason + " | " + " ".join(whole.split())[:160])
+  return out
+
+
 def register_sheet(z):
   # worksheet path of the sheet whose tab carries the register
   try:
@@ -207,7 +411,8 @@ def register_sheet(z):
 
 
 def register():
-  """(label, rows): each row is (whole row, its clause cells or whole row)."""
+  """(label, rows, heads): each row is (whole row, clause cells, doc, value,
+  units) strings; heads maps the detected value/units/doc column refs."""
   found = []
   for root, dirs, files in os.walk("."):
     dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() != "templates")
@@ -244,21 +449,36 @@ def register():
         table = sheet_rows(zipfile.ZipFile(io.BytesIO(data)), only=sheet)
     except Exception:
       continue
-    cols, rows = set(), []
+    cols, rows, heads = set(), [], {}
     for r in table:
       head = {c for c, v in r if re.match(r"(clause|section|paragraph|reference)\b", v.strip(), re.I) and len(v) < 40}
       if not cols and head:
         cols = head
+        for c, v in r:
+          s = v.strip().lower()
+          if "doc" not in heads and re.match(r"(document|doc|source)\b", s) and len(v) < 60:
+            heads["doc"] = c
+          elif "value" not in heads and re.match(r"value\b", s) and len(v) < 40:
+            heads["value"] = c
+          elif "units" not in heads and re.match(r"units?\b", s) and len(v) < 40:
+            heads["units"] = c
         continue
       whole = " | ".join(v for _, v in r)
-      rows.append((whole, " | ".join(v for c, v in r if c in cols) or whole))
+      pick = lambda ref: " | ".join(v for c, v in r if c == ref) if ref else ""
+      rows.append((
+          whole,
+          " | ".join(v for c, v in r if c in cols) or whole,
+          pick(heads.get("doc")),
+          pick(heads.get("value")),
+          pick(heads.get("units")),
+      ))
     if rows:
-      return label, rows
-  return None, []
+      return label, rows, heads
+  return None, [], {}
 
 
 def main():
-  live, status = {}, []
+  live, bodies, status = {}, {}, []
   for r, dirs, files in os.walk("."):
     dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_DIRS)
     for n in sorted(files):
@@ -267,6 +487,7 @@ def main():
         continue
       if n.lower().endswith(BINARY):
         live[p] = []
+        bodies[p] = None
         continue
       try:
         body = text(p)
@@ -274,27 +495,43 @@ def main():
         continue
       if body is None:
         continue
+      bodies[p] = body
       status += [(p, " ".join(l.split())[:TEXT]) for l in body.splitlines() if STATUS.search(l)] if len(body) <= LONG_DOC_CHARS else []
       # a long published standard keeps no clause list, but stays live so it
       # can be reported as uncited when no register row cites it
       live[p] = clauses(body) if len(body) <= LONG_DOC_CHARS else []
-  label, rows = register()
+  label, rows, heads = register()
+  try:
+    task_text = json.loads("__TASK_TEXT__")
+  except Exception:
+    task_text = ""
+  if not task_text:
+    try:
+      task_text = open("task.md", encoding="utf-8", errors="replace").read(200000)
+    except OSError:
+      task_text = ""
+  limits = parse_limits(task_text)
+  banned = {p for p, _ in status}
+  suspects = hygiene(live, bodies, banned, rows, limits)
+  over = len(rows) > limits["row"]
   try:
     excused = json.load(open("/tmp/ple/no_requirements.json", encoding="utf-8"))
     excused = [json.dumps(e) for e in excused] if isinstance(excused, list) else [json.dumps([k, v]) for k, v in excused.items()]
   except Exception:
     excused = []
-  rows += [(e, e) for e in excused]
+  rows += [(e, e, "", "", "") for e in excused]
   total, missing, uncited = 0, [], []
   for p in sorted(live):
-    mine = [w for whole, w in rows if cites(p, whole)]
+    mine = [r[1] for r in rows if cites(p, r[0])]
     if not mine:
       uncited.append(p)
     total += len(live[p])
     missing += [(p, c, t[:FULL]) for c, t in live[p] if not any(named(c, w) for w in mine)]
   print("CLAUSE_RESULT=" + json.dumps({
       "register": label, "rows": len(rows) - len(excused), "clauses": total,
-      "missing": len(missing), "uncited_docs": uncited}))
+      "missing": len(missing), "uncited_docs": uncited,
+      "suspects": len(suspects), "rows_over_limit": over,
+      "row_limit": limits["row"]}))
   try:  # full clause texts for the batched register decisions (D10-B)
     os.makedirs("/tmp/ple", exist_ok=True)
     with open("/tmp/ple/uncovered.json", "w", encoding="utf-8") as f:
@@ -304,6 +541,9 @@ def main():
   print("UNCOVERED")
   for p, c, t in missing[:CAP]:
     print(f"- {p} | {c} | {t[:TEXT]}")
+  print("REGISTER_SUSPECTS")
+  for s in suspects[:CAP]:
+    print("- " + s)
   print("STATUS_STATEMENTS")
   for p, l in status[:25]:
     print(f"- {p}: {l}")

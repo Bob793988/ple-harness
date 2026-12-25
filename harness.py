@@ -229,6 +229,21 @@ IMAGE_PROMPT = (
 if IMAGES:
   PLANNER += IMAGE_PROMPT
 
+EVIDENCE_RULE = (
+    "Before you mark a requirement, screen or test as passed, find the"
+    " governing record that proves it. If that record is missing,"
+    " incomplete or superseded, or only a non-governing source supports"
+    " it, say exactly what is missing and give the status the procedure"
+    " prescribes for missing evidence (hold, inconclusive, further"
+    " study); never turn missing data into a pass."
+)
+REASONS_RULE = (
+    "Where the task asks for a narrative or design basis, state which"
+    " document governs each conflict and why, which alternatives you"
+    " rejected and why, and which limit governs with its margin, each"
+    " with document and clause."
+)
+
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
 show it is wrong. Compute with code, not by hand; run the calculation, do not estimate. Keep one consistent unit \
@@ -238,7 +253,7 @@ relative to the workdir (for example files/study.xlsx); never tuck a deliverable
 invented (output/, submission/) unless the task explicitly says so - the grader reads the unzipped file at the named \
 path - then open each deliverable again to check it. Write a first complete draft of every deliverable early in the \
 step, then refine it in place: files already written are graded even if the run ends unexpectedly. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
+deliverable, where it is, and the key results. """ + EVIDENCE_RULE + " " + REASONS_RULE
 
 if IMAGES:
   WORKER += IMAGE_PROMPT
@@ -337,6 +352,7 @@ VERIFIER_AUDIT = (
     + " "
     + IFC_CHECK
     + AUDIT_CONSISTENCY
+    + " " + EVIDENCE_RULE + " " + REASONS_RULE
     + " If everything holds, reply with the single word PASS and nothing"
     " else. Otherwise reply with a numbered list of the gaps, each specific"
     " enough to fix: the file, the location, the wrong value, and the"
@@ -2205,7 +2221,10 @@ async def _solve(session):
       parsable.
     """
     check = await session.exec(
-        f"timeout 300 python3 - <<'PLECLAUSE'\n{CLAUSE_SCAN}\nPLECLAUSE",
+        "timeout 300 python3 - <<'PLECLAUSE'\n"
+        + CLAUSE_SCAN.replace(
+            '"__TASK_TEXT__"', json.dumps(str(task or "")[:20000]))
+        + "\nPLECLAUSE",
         timeout_sec=300,
     )
     out = str(check.get("output", ""))
@@ -2218,16 +2237,22 @@ async def _solve(session):
       return None
     if not isinstance(result, dict):
       return None
-    uncovered, status, section = [], [], None
+    uncovered, status, suspects, section = [], [], [], None
     for line in out.splitlines():
       stripped = line.strip()
       if stripped == "UNCOVERED":
         section = "uncovered"
       elif stripped == "STATUS_STATEMENTS":
         section = "status"
+      elif stripped == "REGISTER_SUSPECTS":
+        section = "suspects"
       elif stripped.startswith("- ") and section:
-        (uncovered if section == "uncovered" else status).append(stripped[2:])
-    return {"result": result, "uncovered": uncovered, "status": status}
+        (uncovered if section == "uncovered" else
+         status if section == "status" else suspects).append(stripped[2:])
+    return {
+        "result": result, "uncovered": uncovered, "status": status,
+        "suspects": suspects,
+    }
 
   def note_scan(scan):
     """Remembers the register path from the latest clause scan (D12).
@@ -2491,7 +2516,10 @@ async def _solve(session):
     accepted rows and the "none" verdicts, and then ONE fresh TOOLS
     conversation merges the rows into the register, opens the documents for
     needs_check clauses and uncited documents, and ends with the
-    DESIGN_GAPS line; that list is sent ONCE to the worker conversation
+    DESIGN_GAPS line; suspect register rows from the deterministic
+    hygiene scan ride along in the same merge message, or get ONE
+    merge of their own when the gate would otherwise stay silent
+    (D13-A7); that list is sent ONCE to the worker conversation
     with the usual summary protection. The merge reply never replaces
     `summary`. No second decision round. Any exception is logged, never
     raised: the gate must not crash the run.
@@ -2512,7 +2540,54 @@ async def _solve(session):
       note_scan(scan)
       missing = int(result.get("missing") or 0)
       uncited = [str(doc) for doc in result.get("uncited_docs") or []]
+      suspects = [str(s) for s in scan.get("suspects") or []]
+      suspect_count = int(result.get("suspects") or len(suspects))
+      row_limit = int(result.get("row_limit") or 150)
+      hygiene_msg = ""
+      if suspects or result.get("rows_over_limit"):
+        lines = [f"- {s}" for s in suspects[:150]]
+        if result.get("rows_over_limit"):
+          lines.append(
+              f"- the register has {int(result.get('rows') or 0)} rows"
+              f" (limit {row_limit})")
+        hygiene_msg = (
+            "## Register hygiene\nThe scan flags these rows as"
+            " suspect:\n" + "\n".join(lines)
+            + f"\nfix, split or delete these rows; put rows for hard"
+            f" requirements first; keep at most {row_limit} rows"
+            " unless the task says otherwise")
       if missing == 0 and not uncited:
+        if not hygiene_msg:
+          return
+        if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
+          return
+        await agent(
+            session,
+            conversation(
+                WORKER, session,
+                f"{CLAUSE_MERGE}\n\n## Task\n{task}\n\n"
+                + hygiene_msg,
+            ),
+            TOOLS,
+            until(CHECK_SHARE / 2),
+        )
+        register_note = (
+            "The register was extended by another engineer and is now"
+            " the master copy. Never regenerate it from your script:"
+            " read the current register, change only wrong rows, and"
+            " repackage it."
+        )
+        scan = await scan_clauses()
+        after, rows_after = 0, int(result.get("rows") or 0)
+        if scan is not None:
+          note_scan(scan)
+          after = int(scan["result"].get("suspects") or 0)
+          rows_after = int(scan["result"].get("rows") or 0)
+          await log_clauses(2, scan, 0, 0, 0)
+        await session.log(
+            f"register_suspect before={suspect_count} after={after}"
+            f" rows={rows_after}")
+        await save_register_good(scan)
         return
       if not time_for(until(CHECK_SHARE / 2)) or not budget_ok():
         return
@@ -2567,6 +2642,8 @@ async def _solve(session):
                 "## Status statements\n"
                 + "\n".join(f"- {line}" for line in scan["status"])
             )
+          if hygiene_msg:
+            sections.append(hygiene_msg)
           merge_reply = await agent(
               session,
               conversation(
@@ -2602,11 +2679,17 @@ async def _solve(session):
             if fix_reply and len(fix_reply) > 200:
               summary = fix_reply
       scan = await scan_clauses()
+      after, rows_after = 0, int(result.get("rows") or 0)
       if scan is not None:
         note_scan(scan)
+        after = int(scan["result"].get("suspects") or 0)
+        rows_after = int(scan["result"].get("rows") or 0)
         await log_clauses(
             2, scan, len(accepted), len(none_rows), len(needs_check)
         )
+      await session.log(
+          f"register_suspect before={suspect_count} after={after}"
+          f" rows={rows_after}")
       await save_register_good(scan)
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"clauses: gate failed: {type(exc).__name__}")
