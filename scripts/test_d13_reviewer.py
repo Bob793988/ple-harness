@@ -39,8 +39,10 @@ stubbed agent loop.
 
 import asyncio
 import importlib
+import io
 import json
 import os
+import time
 import pathlib
 import shlex
 import shutil
@@ -505,6 +507,7 @@ def case_scripts():
     os.utime(old, (1000000, 1000000))
     marker = scan_dir / "started.marker"
     marker.write_text("", encoding="utf-8")
+    os.utime(marker, (time.time() - 10, time.time() - 10))
     with zipfile.ZipFile(scan_dir / "output" / "submission.zip", "w") as z:
       z.writestr("summary.md", "The delivered design mass is 777 kg.")
     out = run(harness.REVIEW_NUMSCAN,
@@ -569,6 +572,71 @@ def case_verdict_summary():
           "rebuilt the section" in (result or "") and "2: FIXED" not in result)
     check("8: session.final_message carries no verdict lines either",
           "2: FIXED" not in str(session.final_message or ""))
+
+    # S1b (D14): a re-ask reply that holds only verdict lines must put the
+    # pre-re-ask final message back, not an empty or short text
+    session = Session(scan_dir=scan_dir)
+    session.final_message = "The real summary from before the gate."
+    stub = Stub(verdict_reply="1: COVERED\n3: COVERED",
+                reask_reply="2: FIXED\n2: FIXED again\n2: FIXED once more")
+    result = run_case(session, stub)
+    check("9: a verdict-only re-ask reply restores the earlier final message",
+          session.final_message == "The real summary from before the gate."
+          and "2: FIXED" not in (result or ""))
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_embedded(script, cwd, **repl):
+  """Writes an embedded harness script to a file and runs it in `cwd`."""
+  body = script
+  for key, value in repl.items():
+    body = body.replace(key, value)
+  handle = tempfile.NamedTemporaryFile(
+      "w", suffix=".py", delete=False, encoding="utf-8")
+  handle.write(body)
+  handle.close()
+  proc = subprocess.run(
+      [sys.executable, handle.name], capture_output=True, text=True,
+      cwd=str(cwd), timeout=180)
+  os.unlink(handle.name)
+  assert proc.returncode == 0, proc.stderr
+  return proc.stdout
+
+
+def case_docx_member():
+  """Fix S1a (D14): a real .docx member of a real zip is read."""
+  if not D13B_READY:
+    check("10: the reviewer gate exists in the harness", False)
+    return
+  tmp = pathlib.Path(tempfile.mkdtemp(prefix="ple_d13d_"))
+  try:
+    scan_dir = build_scan_dir(tmp / "scan")
+    (scan_dir / "output").mkdir(exist_ok=True)
+    marker = scan_dir / "started.marker"
+    marker.write_text("", encoding="utf-8")
+    # keep the marker strictly older than the deliverables (coarse mtimes)
+    os.utime(marker, (time.time() - 10, time.time() - 10))
+    docx_buffer = io.BytesIO()
+    with zipfile.ZipFile(docx_buffer, "w", zipfile.ZIP_DEFLATED) as docx:
+      docx.writestr(
+          "[Content_Types].xml",
+          "<?xml version=\"1.0\"?><Types/>")
+      docx.writestr(
+          "word/document.xml",
+          "<?xml version=\"1.0\"?><w:document><w:body>"
+          "<w:p><w:r><w:t>The delivered mass is 888 kg.</w:t></w:r></w:p>"
+          "</w:body></w:document>")
+    with zipfile.ZipFile(scan_dir / "output" / "submission.zip", "w") as z:
+      z.writestr("memo.docx", docx_buffer.getvalue())
+    out = run_embedded(harness.REVIEW_NUMSCAN, scan_dir,
+                       __NUMBERS__=json.dumps([888]),
+                       __TEXT__=json.dumps(""),
+                       __MARKER__=json.dumps(str(marker)))
+    result = json.loads(
+        out[out.rfind("REVIEW_NUMBERS=") + len("REVIEW_NUMBERS="):])
+    check("10: a number inside a docx member of submission.zip is found",
+          888 in result["found"])
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -581,6 +649,7 @@ def main():
   case_scripts()
   case_string_numbers()
   case_verdict_summary()
+  case_docx_member()
   failed = [name for name, ok in RESULTS if not ok]
   for name, ok in RESULTS:
     print(("PASS" if ok else "FAIL") + f": {name}")

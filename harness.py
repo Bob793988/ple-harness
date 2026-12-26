@@ -84,6 +84,28 @@ CONTEXT_FULL = re.compile(
     re.I,
 )
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
+# S2 (D14): one-shot context compaction, off unless COMPACT=1. When a
+# conversation's prompt passes COMPACT_THRESHOLD estimated tokens, old tool
+# results are rewritten once; the next rewrite waits for the next crossing.
+# Threshold chosen from the stored runs (artifacts/*/trajectory.json):
+# per-call prompts peak between ~25k and ~118k estimated tokens with a
+# median peak near 70k, so 60k catches the long runs and leaves short
+# runs untouched. Few and large rewrites only: each one breaks the cache
+# prefix.
+COMPACT = os.environ.get("COMPACT", "0") not in ("", "0")
+COMPACT_THRESHOLD = 60_000
+# characters a compacted tool result keeps at head and tail
+COMPACT_KEEP = 1000
+# rounds (assistant turns with tool calls) whose results stay untouched
+COMPACT_ROUNDS = 10
+# a tool result carrying any of these harness gate markers is never
+# rewritten (the gates parse them)
+COMPACT_GATE_MARKS = (
+    "gate:", "review:", "clauses:", "register:", "verifier:", "finalize:",
+    "anchors:", "PKG_MISSING=", "REVIEW_VERIFY=", "REVIEW_NUMBERS=",
+    "CLAUSE_RESULT=", "REGISTER_ROWS=", "REGISTER_RESULT=",
+    "GOVERNING_DOCS", "DO_NOT_CITE", "budget:", "harness error",
+)
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
@@ -861,7 +883,11 @@ def member_text(z, name):
     except Exception:
       return None
   if low.endswith(".docx"):
-    x = z.read(name).decode("utf-8", "replace")
+    try:
+      inner = zipfile.ZipFile(io.BytesIO(z.read(name)))
+      x = inner.read("word/document.xml").decode("utf-8", "replace")
+    except Exception:
+      return None
     return "\n".join(strip(a) for a in re.split(r"</w:p>|</w:tr>", x))
   if low.endswith(".xlsx"):
     try:
@@ -1690,6 +1716,115 @@ async def shorten(session, messages):
   return True
 
 
+def prompt_estimate(messages):
+  """Estimates a conversation's prompt size in tokens.
+
+  One token per four characters of every message's text content and tool
+  call arguments — the same rough ratio the stored runs show between
+  characters and the gateway's token counts.
+
+  Args:
+    messages: The conversation, in OpenAI chat format.
+
+  Returns:
+    The estimated prompt size in tokens.
+  """
+  total = 0
+  for m in messages:
+    content = m.get("content")
+    total += (
+        len(content) if isinstance(content, str)
+        else len(json.dumps(content or "", default=str))
+    )
+    calls = m.get("tool_calls")
+    if calls:
+      total += len(json.dumps(calls, default=str))
+  return total // 4
+
+
+# one compaction state per conversation (keyed by the list's identity;
+# conversations live for the whole run)
+_COMPACT_STATE = {}
+
+
+def compact_prompt(messages):
+  """Rewrites old tool results once when the prompt passes the threshold.
+
+  One-shot: after a rewrite the conversation must dip below the threshold
+  before it can compact again, so rewrites stay few and large (each one
+  breaks the cache prefix). Tool results older than the last
+  `COMPACT_ROUNDS` rounds are rewritten; system and user messages, the
+  assistant's own text, tool call ids, the newest rounds, image contents
+  and any result carrying a harness gate message are never touched. A
+  marker in each rewrite tells the model how to get the text back.
+
+  Args:
+    messages: The conversation, modified in place.
+
+  Returns:
+    The index of the first rewritten message, or None when nothing was
+    rewritten (below threshold, not armed, nothing compactable, or a
+    rewrite that would save under 5% of the prompt).
+  """
+  state = _COMPACT_STATE.setdefault(id(messages), {"armed": True})
+  total = prompt_estimate(messages)
+  if total < COMPACT_THRESHOLD:
+    state["armed"] = True
+    return None
+  if not state["armed"]:
+    return None
+  state["armed"] = False
+  rounds = [
+      i for i, m in enumerate(messages)
+      if m.get("role") == "assistant" and m.get("tool_calls")
+  ]
+  if len(rounds) <= COMPACT_ROUNDS:
+    return None
+  cutoff = rounds[-COMPACT_ROUNDS]
+
+  def touchable(m, i):
+    content = m.get("content")
+    return (
+        m.get("role") == "tool" and i < cutoff
+        and isinstance(content, str)
+        and not any(mark in content for mark in COMPACT_GATE_MARKS)
+    )
+
+  # identical repeated results: keep the newest, point the older ones at it
+  pointer = (
+      "[... this tool result is identical to a later one; run the tool"
+      " again to get the text back ...]"
+  )
+  seen = {}
+  first = None
+  for i, m in enumerate(messages):
+    if not touchable(m, i) or len(m["content"]) <= len(pointer):
+      continue
+    digest = hash(m["content"])
+    if digest in seen:
+      messages[seen[digest]]["content"] = pointer
+      first = min(first, seen[digest]) if first is not None else seen[digest]
+    seen[digest] = i
+  # head/tail truncation of long results
+  for i, m in enumerate(messages):
+    if not touchable(m, i) or len(m["content"]) <= 2 * COMPACT_KEEP:
+      continue
+    content = m["content"]
+    lost = len(content) - 2 * COMPACT_KEEP
+    messages[i]["content"] = (
+        content[:COMPACT_KEEP]
+        + f"\n[... {lost} characters cut; read the file again to get the"
+        " full text ...]\n"
+        + content[-COMPACT_KEEP:]
+    )
+    first = i if first is None else min(first, i)
+  if first is None:
+    return None
+  if prompt_estimate(messages) > total - total // 20:
+    return None  # rewrote under 5% of the prompt: not worth the cache break
+  return first
+
+
 def conversation(system, session, prompt):
   """Creates the initial `[system, user]` message list for a role.
 
@@ -1771,6 +1906,8 @@ async def agent(session, messages, tools, until, final=False, budget_share=0.7):
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
+    if COMPACT and compact_prompt(messages) is not None:
+      await session.log("compact: rewrote old tool results")
     if IMAGES:
       trim_images(messages)
     try:
@@ -3664,16 +3801,18 @@ async def _solve(session):
         return
       detail = "\n".join(f'{item["n"]}. {item["item"]}' for item in failing)
       to_work(f"{REVIEW_REASK}\n\n{detail}")
+      prev_final = session.final_message
       fix_reply = await agent(
           session, work, TOOLS, until(CHECK_SHARE / 2), final=True
       )
       # Final-message protection: the verdict list and a short re-ask reply
       # must never overwrite a real summary
       residue = strip_review_verdicts(fix_reply)
-      if residue != str(fix_reply or ""):
-        session.final_message = residue
-      if residue and len(residue) > 200:
+      if len(residue) > 200:
         summary = residue
+        session.final_message = residue
+      elif residue != str(fix_reply or ""):
+        session.final_message = prev_final
     except Exception as exc:  # pylint: disable=broad-except
       await session.log(f"review: failed: {type(exc).__name__}")
 
