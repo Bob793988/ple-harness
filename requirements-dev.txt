@@ -1,0 +1,4 @@
+# Development-only dependencies (figures, tests). The harness itself needs
+# only requirements.txt; install this separately, e.g.
+#   pip install -r requirements-dev.txt
+matplotlib==3.10.0
