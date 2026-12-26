@@ -127,6 +127,58 @@ def main() -> int:
                               run_report.LOCKED_USD_PER_1M,
                               "gemini-3.8-flash") is None)
 
+    # Real console format: the evaluator writes every session.log line as
+    # "harness: <text>" (kit relay._notes), so markers are not at line start
+    run_c = root / "run-c"
+    trial = run_c / "attempt1/jobs/dev/wind__t1"
+    (trial / "agent").mkdir(parents=True)
+    (trial / "agent" / "trajectory.json").write_text(json.dumps({
+        "steps": [
+            {"source": "agent"},
+            {"source": "agent", "tool_calls": [
+                {"tool_call_id": "1", "function_name": "view_image"}]},
+            {"source": "agent", "tool_calls": [
+                {"tool_call_id": "2", "function_name": "exec"}]},
+            {"source": "agent", "tool_calls": [
+                {"tool_call_id": "3", "function_name": "view_image"}]},
+        ]
+    }))
+    (trial / "ple-harness.txt").write_text("\n".join([
+        "harness: plan: design the deck",
+        "... [3 log line(s) cut here] ...",
+        "harness: gate: round=1 rows=8 fail=0 missing=0",
+        "harness: clauses: round=1 rows=86 clauses=41 missing=3"
+        " docs_uncited=2 decided=0 none=0 needs_check=0",
+        "harness: clauses: round=2 rows=90 clauses=41 missing=0"
+        " docs_uncited=0 decided=12 none=1 needs_check=0",
+        "harness: register: rows=86 docs_cited=80 docs_uncited=2"
+        " dead_cited=0",
+        "harness: review: items=12 kept=10 dropped=2 unverified=1",
+        "harness: register_suspect before=11 after=3 rows=90",
+        "harness: verifier: PASS",
+        "harness: finalize: forced final answer",
+        "serve status=ok",
+    ]) + "\n")
+    (run_c / "results.json").write_text(json.dumps({
+        "submission": "test", "model": "google-cloud/gemini-3.8-flash",
+        "tasks": [{"id": "wind", "score": 0.5, "seconds": 100.0,
+                   "trial": "attempt1/jobs/dev/wind__t1",
+                   "tokens": {"input": 10, "cache": 0, "output": 1}}],
+    }))
+    row_c = run_report.load_run(run_c)["rows"][0]
+    check("prefixed gate line parsed", row_c["gate_rounds"] == 1)
+    check("prefixed register line captured",
+          "docs_uncited=2" in row_c["register"])
+    check("clause rounds = max round seen", row_c["clause_rounds"] == 2)
+    check("prefixed verifier line parsed",
+          row_c["verifier"] == 1 and row_c["verifier_non_pass"] == 0)
+    check("finalize found behind the prefix", row_c["finalize"] is True)
+    check("images viewed counted from trajectory", row_c["images"] == 2)
+    check("review kept/dropped parsed",
+          row_c["review"] == "10/2")
+    check("register_suspect before/after parsed",
+          row_c["suspects"] == "11→3")
+
   failed = [name for name, ok in RESULTS if not ok]
   for name, ok in RESULTS:
     print(f"{'PASS' if ok else 'FAIL'}: {name}")

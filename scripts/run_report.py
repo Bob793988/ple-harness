@@ -22,8 +22,9 @@ holding the runs (the Mac or the VM), then paste the printed markdown back:
 
 Per task it prints one markdown row:
     task | score | seconds | input | cached | output | cost_stage2 |
-    cost_paid | model calls | gate rounds | register line | verifier
-    verdicts | finalize?
+    cost_paid | model calls | images | gate rounds | clause rounds |
+    register line | review kept/dropped | register_suspect |
+    verifier verdicts | finalize?
 followed by a totals row; with two or more run directories it also prints a
 side-by-side score table with the deltas between consecutive runs.
 
@@ -46,6 +47,7 @@ print "-" in both cost columns.
 
 import json
 import pathlib
+import re
 import sys
 
 # USD per 1M tokens: (input, output, cached) — Kaggle's locked Stage-2 table
@@ -124,15 +126,22 @@ def cost_usd(tokens, table, key):
 def scan_log(trial):
   """Extracts harness log markers from a trial directory.
 
+  The evaluator writes each `session.log` line into the trial console as
+  ``harness: <text>`` (kit `relay._notes`), so markers are matched anywhere
+  in a line, never with `startswith`.
+
   Args:
     trial: The trial directory path, or None (when results.json names no
       trial directory).
 
   Returns:
     A dict with `gate_rounds` (max `gate: round=k` seen), `register` (the
-    last `register:` line), `verifier` and `verifier_non_pass` counts, and
-    `finalize` (whether a `finalize:` line exists). Values degrade to
-    None/0/"" when no transcript is found.
+    last `register: rows=` line), `verifier` and `verifier_non_pass`
+    counts, `finalize` (whether a `finalize:` line exists),
+    `clause_rounds` (max `clauses: round=k` seen), `review_kept` and
+    `review_dropped` (from the last `review: items=` line), and
+    `suspect_before`/`suspect_after` (from the last `register_suspect`
+    line). Values degrade to None/0/"" when no transcript is found.
   """
   out = {
       "gate_rounds": None,
@@ -140,6 +149,11 @@ def scan_log(trial):
       "verifier": 0,
       "verifier_non_pass": 0,
       "finalize": False,
+      "clause_rounds": None,
+      "review_kept": None,
+      "review_dropped": None,
+      "suspect_before": None,
+      "suspect_after": None,
   }
   if trial is None or not trial.is_dir():
     return out
@@ -153,48 +167,82 @@ def scan_log(trial):
     except OSError:
       continue
     for line in text.splitlines():
-      if line.startswith("gate: round="):
+      pos = line.find("gate: round=")
+      if pos != -1:
+        after = line[pos + len("gate: round="):]
         try:
-          found = int(line[len("gate: round="):].split("]", 1)[0]
-                     .split(",", 1)[0].split(" ", 1)[0])
+          found = int(after.split("]", 1)[0].split(",", 1)[0].split(" ", 1)[0])
         except ValueError:
           continue
         out["gate_rounds"] = max(out["gate_rounds"] or 0, found)
-      elif line.startswith("register: "):
-        out["register"] = line[len("register: "):][:80]
-      elif line.startswith("verifier:"):
+      pos = line.find("register: rows=")
+      if pos != -1:
+        out["register"] = line[pos:][:80]
+      pos = line.find("verifier:")
+      if pos != -1:
         out["verifier"] += 1
-        if "PASS" not in line[:30] and line[len("verifier:"):].strip():
+        body = line[pos + len("verifier:"):]
+        if "PASS" not in body[:30] and body.strip():
           out["verifier_non_pass"] += 1
-      elif line.startswith("finalize:"):
+      if "finalize:" in line:
         out["finalize"] = True
+      pos = line.find("clauses: round=")
+      if pos != -1:
+        after = line[pos + len("clauses: round="):]
+        try:
+          found = int(after.split("]", 1)[0].split(",", 1)[0].split(" ", 1)[0])
+        except ValueError:
+          continue
+        out["clause_rounds"] = max(out["clause_rounds"] or 0, found)
+      pos = line.find("review: items=")
+      if pos != -1:
+        kept = re.search(r"kept=(\d+)", line)
+        dropped = re.search(r"dropped=(\d+)", line)
+        if kept:
+          out["review_kept"] = int(kept.group(1))
+        if dropped:
+          out["review_dropped"] = int(dropped.group(1))
+      pos = line.find("register_suspect before=")
+      if pos != -1:
+        before = re.search(r"before=(\d+)", line)
+        after = re.search(r"after=(\d+)", line)
+        if before:
+          out["suspect_before"] = int(before.group(1))
+        if after:
+          out["suspect_after"] = int(after.group(1))
   return out
 
 
 def count_model_calls(trial):
-  """Counts the agent turns in a trial's trajectory.json.
+  """Counts the agent turns and image views in a trial's trajectory.json.
 
   Args:
     trial: The trial directory path.
 
   Returns:
-    The number of steps with `source == "agent"` (one model call each), or
-    None when the trajectory is missing or unreadable.
+    `(calls, images)`: the number of steps with `source == "agent"` (one
+    model call each) and the number of `view_image` tool calls; `None`
+    each when the trajectory is missing or unreadable.
   """
   path = trial / "agent" / "trajectory.json"
   if not path.is_file():
-    return None
+    return None, None
   try:
     data = json.loads(path.read_text(errors="replace"))
   except (OSError, ValueError):
-    return None
+    return None, None
   steps = data.get("steps") if isinstance(data, dict) else None
   if not isinstance(steps, list):
-    return None
-  return sum(
-      1 for step in steps
-      if isinstance(step, dict) and step.get("source") == "agent"
-  )
+    return None, None
+  calls = images = 0
+  for step in steps:
+    if not isinstance(step, dict) or step.get("source") != "agent":
+      continue
+    calls += 1
+    for call in step.get("tool_calls") or []:
+      if isinstance(call, dict) and call.get("function_name") == "view_image":
+        images += 1
+  return calls, images
 
 
 def fmt(value, digits=None, scale=None):
@@ -243,7 +291,17 @@ def load_run(run_dir):
     tokens = task.get("tokens") or None
     trial = run / task["trial"] if task.get("trial") else None
     marks = scan_log(trial)
-    calls = count_model_calls(trial)
+    calls, images = count_model_calls(trial)
+    review = (
+        f"{marks['review_kept']}/{marks['review_dropped']}"
+        if marks["review_kept"] is not None
+        or marks["review_dropped"] is not None else "-"
+    )
+    suspects = (
+        f"{marks['suspect_before']}→{marks['suspect_after']}"
+        if marks["suspect_before"] is not None
+        or marks["suspect_after"] is not None else "-"
+    )
     rows.append({
         "id": str(task.get("id", "?")),
         "score": num(task.get("score")),
@@ -254,8 +312,12 @@ def load_run(run_dir):
         "cost_stage2": cost_usd(tokens, LOCKED_USD_PER_1M, key),
         "cost_paid": cost_usd(tokens, PAID_USD_PER_1M, key),
         "calls": calls,
+        "images": images,
         "gate_rounds": marks["gate_rounds"],
+        "clause_rounds": marks["clause_rounds"],
         "register": marks["register"],
+        "review": review,
+        "suspects": suspects,
         "verifier": marks["verifier"],
         "verifier_non_pass": marks["verifier_non_pass"],
         "finalize": marks["finalize"],
@@ -271,21 +333,22 @@ def load_run(run_dir):
 
 def task_table(run):
   """Prints the per-task markdown table plus a totals row for one run."""
-  print(f"### {run['name']} — model `{run['model']}`")
+  print("### %s — model `%s`" % (run["name"], run["model"]))
   print()
   print("| task | score | seconds | input | cached | output | cost_stage2 |"
-        " cost_paid | model calls | gate rounds | register line | verifier"
+        " cost_paid | model calls | images | gate rounds | clause rounds |"
+        " register line | review kept/dropped | register_suspect | verifier"
         " verdicts | finalize? |")
-  print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+  print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
   totals = {"score": [], "seconds": 0.0, "input": 0.0, "cache": 0.0,
             "output": 0.0, "cost_stage2": 0.0, "cost_paid": 0.0,
-            "calls": 0}
+            "calls": 0, "images": 0}
   for row in run["rows"]:
     for name in ("score",):
       if row[name] is not None:
         totals[name].append(row[name])
     for name in ("seconds", "input", "cache", "output", "cost_stage2",
-                 "cost_paid", "calls"):
+                 "cost_paid", "calls", "images"):
       if row[name] is not None:
         totals[name] += row[name]
     verdicts = "-"
@@ -302,15 +365,18 @@ def task_table(run):
         fmt(row["cost_stage2"], digits=4),
         fmt(row["cost_paid"], digits=4),
         fmt(row["calls"]),
+        fmt(row["images"]),
         fmt(row["gate_rounds"]),
+        fmt(row["clause_rounds"]),
         row["register"] or "-",
+        row["review"],
+        row["suspects"],
         verdicts,
         "yes" if row["finalize"] else "no",
     ]
     print("| " + " | ".join(str(c) for c in cells) + " |")
   if not run["rows"]:
-    print("| (no results.json rows) | - | - | - | - | - | - | - | - | - | - |"
-          " - | - |")
+    print("| (no results.json rows) |" + " - |" * 16)
     return
   mean = sum(totals["score"]) / len(totals["score"]) if totals["score"] else None
   cells = [
@@ -323,6 +389,10 @@ def task_table(run):
       fmt(totals["cost_stage2"], digits=4),
       fmt(totals["cost_paid"], digits=4),
       fmt(totals["calls"]),
+      fmt(totals["images"]),
+      "-",
+      "-",
+      "-",
       "-",
       "-",
       "-",
